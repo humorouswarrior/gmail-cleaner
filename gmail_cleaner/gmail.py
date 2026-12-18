@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 API = "https://gmail.googleapis.com/gmail/v1/users/me"
-DEFAULT_RATE = 8.0  # metadata reads per second: within the lowest per-user quota measured on a real project
+DEFAULT_RATE = 6.0  # metadata reads/s (5 quota units each): under a third of the 6,000 units/min/user a real project had
 METADATA_HEADERS = ["From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "List-Unsubscribe-Post"]
 # system labels the cleaner changes: archive = -INBOX, read = -UNREAD
 INBOX, UNREAD, TRASH, STARRED, IMPORTANT, SENT = "INBOX", "UNREAD", "TRASH", "STARRED", "IMPORTANT", "SENT"

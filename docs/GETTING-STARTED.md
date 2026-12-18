@@ -63,7 +63,7 @@ gmail-cleaner serve     # opens the app on your real mailbox
 
 When you sign in, Google says **"Google hasn't verified this app"**. That's expected for an app you made yourself: click **Continue**.
 
-In the app, click **Sync** (top right). The first sync reads the *headers* of every email (who it's from, the subject, the date, the size), never the contents. It takes a few minutes for a large mailbox, about 8 minutes for 20,000 emails, and shows its progress. Later syncs only pick up what changed and take seconds.
+In the app, click **Sync** (top right). The first sync reads the *headers* of every email (who it's from, the subject, the date, the size), never the contents. Google limits how fast this may go, so it reads about 6 emails a second: roughly 30 minutes for 10,000 emails. It shows its progress, and you can stop and restart it: emails already read are kept. Later syncs only pick up what changed and take seconds.
 
 ## Step 4: Take the quick wins
 
