@@ -2,6 +2,8 @@
 
 gmail-cleaner talks to Gmail through Google's official Gmail API. Google only lets an app use that API with an **OAuth client**, an ID Google issues for the app. Because this is a tool you run yourself, you create your own client in your own Google Cloud project. It's free, and it means no one else (including the author of this tool) ever has access to your mail.
 
+**It costs nothing.** The Gmail API is free at any volume: Google only limits how fast an app may call it (the tool slows down to stay within that), and never bills for it. No billing account or payment card is needed. If Google Cloud offers a free trial or asks you to "activate a full account", you can skip it. If your project already has a billing account linked, you can disable billing for it (**Billing → My projects → ⋮ → Disable billing**) and the tool keeps working. gmail-cleaner uses nothing else from Google Cloud: no servers, storage or databases.
+
 You only do this once. You don't need to try the tool: `gmail-cleaner demo` runs everything against a made-up mailbox.
 
 > Google renames its console pages from time to time. If a name below doesn't match exactly, look for the closest one; the steps stay the same.
