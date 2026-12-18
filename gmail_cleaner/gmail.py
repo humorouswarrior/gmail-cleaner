@@ -46,31 +46,65 @@ class HistoryExpired(Exception):
 
 
 class RateGate:
-    """At most `per_second` calls per second, across threads."""
+    """At most `per_second` calls per second, across threads. Adapts: Gmail's rate-limit replies halve the rate
+    (down to `floor`), and a run of successes brings it back up step by step (to the starting rate). Gmail's
+    per-user limits differ between projects, so a fixed rate is either slow or, on a new project, too fast."""
 
-    def __init__(self, per_second: float):
-        self.interval = 1.0 / per_second
+    def __init__(self, per_second: float, floor: float = 2.0):
+        self.max_rate = self.rate = per_second
+        self.floor = min(floor, per_second)
         self.lock = threading.Lock()
         self.next = 0.0
+        self.ok_streak = 0
 
     def wait(self) -> None:
         with self.lock:
             now = time.monotonic()
             delay = self.next - now
-            self.next = max(now, self.next) + self.interval
+            self.next = max(now, self.next) + 1.0 / self.rate
         if delay > 0:
             time.sleep(delay)
 
+    def slow_down(self) -> None:
+        with self.lock:
+            self.rate = max(self.floor, self.rate / 2)
+            self.ok_streak = 0
+
+    def success(self) -> None:
+        with self.lock:
+            self.ok_streak += 1
+            if self.ok_streak >= 200 and self.rate < self.max_rate:
+                self.rate = min(self.max_rate, self.rate * 1.25)
+                self.ok_streak = 0
+
+
+def is_rate_limit(status: int, text: str) -> bool:
+    """Gmail says "slow down" as 429, or as 403 with rateLimitExceeded / userRateLimitExceeded / "Quota exceeded"."""
+    if status == 429:
+        return True
+    low = text.lower()
+    return status == 403 and ("ratelimitexceeded" in low or "quota exceeded" in low or "quotaexceeded" in low)
+
+
+def retry_wait(resp, attempt: int) -> float:
+    """How long to wait before retrying a rate-limited call: Retry-After if given, otherwise growing steps up to
+    a minute (Gmail's per-user quota is counted per minute)."""
+    try:
+        after = float(resp.headers.get("Retry-After") or 0)
+    except ValueError:
+        after = 0
+    return min(60.0, max(after, 5.0 * (attempt + 1)))
+
 
 class Gmail:
-    def __init__(self, session: requests.Session, base_url: str = API, workers: int = 8, per_second: float = 40):
+    def __init__(self, session: requests.Session, base_url: str = API, workers: int = 8, per_second: float = 20):
         self.s = session
         self.base = base_url.rstrip("/")
         self.workers = workers
         self.gate = RateGate(per_second)
 
     # ---- plumbing ----
-    def _call(self, method: str, path: str, *, params=None, json=None, retries: int = 6):
+    def _call(self, method: str, path: str, *, params=None, json=None, retries: int = 10):
         for attempt in range(retries):
             self.gate.wait()
             try:
@@ -80,8 +114,13 @@ class Gmail:
                     raise GmailError(0, f"network error: {e}") from e
                 time.sleep(min(2**attempt, 30))
                 continue
-            rate_limited_403 = r.status_code == 403 and ("rateLimitExceeded" in r.text or "userRateLimitExceeded" in r.text)
-            if r.status_code in (429, 500, 502, 503, 504) or rate_limited_403:
+            if is_rate_limit(r.status_code, r.text):
+                self.gate.slow_down()
+                if attempt == retries - 1:
+                    raise GmailError(r.status_code, explain(r.status_code, r.text)[:400])
+                time.sleep(retry_wait(r, attempt))
+                continue
+            if r.status_code in (500, 502, 503, 504):
                 if attempt == retries - 1:
                     raise GmailError(r.status_code, r.text[:300])
                 time.sleep(min(2**attempt, 30))
@@ -94,6 +133,7 @@ class Gmail:
                 except ValueError:
                     msg = r.text
                 raise GmailError(r.status_code, explain(r.status_code, msg)[:400])
+            self.gate.success()
             return r.json() if r.content else {}
         raise GmailError(0, "unreachable")
 

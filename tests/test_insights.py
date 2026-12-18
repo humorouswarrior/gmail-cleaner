@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 
 import pytest
 
@@ -64,3 +65,74 @@ def test_errors_say_what_to_do():
     assert "step 2" in explain(403, "Gmail API has not been used in project 123 before or it is disabled.")
     assert "gmail-cleaner auth" in explain(401, "Invalid Credentials")
     assert explain(400, "Bad thing") == "Bad thing"
+
+
+# ---------- Gmail's rate limits (found on a real account: a new project's per-minute quota) ----------
+
+
+class _Resp:
+    def __init__(self, status, text="", headers=None):
+        self.status_code, self.text, self.headers = status, text, headers or {}
+        self.content = text.encode()
+
+    def json(self):
+        return json.loads(self.text)
+
+
+class _FlakySession:
+    """Answers with Gmail's real quota error `fail` times, then succeeds."""
+
+    QUOTA = json.dumps(
+        {
+            "error": {
+                "code": 403,
+                "message": "Quota exceeded for quota metric 'Total Query Cost' and limit "
+                "'Units per minute per user' of service 'gmail.googleapis.com'",
+                "errors": [{"reason": "rateLimitExceeded"}],
+            }
+        }
+    )
+
+    def __init__(self, fail):
+        self.fail, self.calls = fail, 0
+
+    def request(self, method, url, **kw):
+        self.calls += 1
+        if self.calls <= self.fail:
+            return _Resp(403, self.QUOTA, {"Retry-After": "0"})
+        return _Resp(200, '{"emailAddress": "me@example.com"}')
+
+
+def test_quota_errors_are_retried_and_slow_the_pace_down(monkeypatch):
+    from gmail_cleaner import gmail as gm
+
+    waits = []
+    monkeypatch.setattr(gm.time, "sleep", lambda s: waits.append(s))
+    g = gm.Gmail(_FlakySession(fail=3), "https://gmail.test/gmail/v1/users/me", per_second=20)
+    assert g.profile()["emailAddress"] == "me@example.com"
+    assert g.gate.rate == 2.5  # halved three times
+    assert [w for w in waits if w >= 5] == [5.0, 10.0, 15.0]  # growing waits for a per-minute quota
+
+
+def test_rate_recovers_after_successes():
+    from gmail_cleaner.gmail import RateGate
+
+    g = RateGate(20)
+    g.slow_down()
+    g.slow_down()
+    assert g.rate == 5
+    for _ in range(200):
+        g.success()
+    assert g.rate == 6.25
+    for _ in range(5000):
+        g.success()
+    assert g.rate == 20  # never above the starting rate
+
+
+def test_rate_limit_detection():
+    from gmail_cleaner.gmail import is_rate_limit
+
+    assert is_rate_limit(429, "")
+    assert is_rate_limit(403, _FlakySession.QUOTA)
+    assert is_rate_limit(403, '{"error": {"errors": [{"reason": "userRateLimitExceeded"}]}}')
+    assert not is_rate_limit(403, "Request had insufficient authentication scopes.")
