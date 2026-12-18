@@ -331,15 +331,19 @@ class CDP:
 def test_page_in_a_browser(app):
     c, _, _ = app
     prof = tempfile.mkdtemp(prefix="gc-browser-")
+    # CI runners (throwaway VMs) can't use Chrome's sandbox; local runs keep it
+    extra = ["--no-sandbox"] if os.environ.get("CI") else []
     proc = subprocess.Popen(
-        [BROWSER, "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={prof}", "--remote-debugging-port=0", "about:blank"],
+        [BROWSER, "--headless=new", "--disable-gpu", "--no-first-run", *extra, f"--user-data-dir={prof}", "--remote-debugging-port=0", "about:blank"],
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
     try:
         pf = os.path.join(prof, "DevToolsActivePort")
         end = time.time() + 30
         while not (os.path.exists(pf) and open(pf).read().strip()):
+            if proc.poll() is not None:
+                raise AssertionError("browser exited: " + proc.stderr.read().decode(errors="replace")[-500:])
             assert time.time() < end, "browser didn't start"
             time.sleep(0.1)
         port = open(pf).read().split()[0]
