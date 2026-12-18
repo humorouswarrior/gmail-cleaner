@@ -56,6 +56,7 @@ class RateGate:
         self.lock = threading.Lock()
         self.next = 0.0
         self.ok_streak = 0
+        self.last_slowdown = -1e9
 
     def wait(self) -> None:
         with self.lock:
@@ -66,14 +67,20 @@ class RateGate:
             time.sleep(delay)
 
     def slow_down(self) -> None:
+        """Halve the rate, once per burst: parallel workers hit the same limit together, and each of their
+        replies must not halve it again (found on a real account: 8 workers took 20/s to the floor at once)."""
         with self.lock:
-            self.rate = max(self.floor, self.rate / 2)
+            now = time.monotonic()
             self.ok_streak = 0
+            if now - self.last_slowdown < 10:
+                return
+            self.last_slowdown = now
+            self.rate = max(self.floor, self.rate / 2)
 
     def success(self) -> None:
         with self.lock:
             self.ok_streak += 1
-            if self.ok_streak >= 200 and self.rate < self.max_rate:
+            if self.ok_streak >= 100 and self.rate < self.max_rate:
                 self.rate = min(self.max_rate, self.rate * 1.25)
                 self.ok_streak = 0
 

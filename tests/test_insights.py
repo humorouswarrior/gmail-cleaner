@@ -107,10 +107,12 @@ def test_quota_errors_are_retried_and_slow_the_pace_down(monkeypatch):
     from gmail_cleaner import gmail as gm
 
     waits = []
-    monkeypatch.setattr(gm.time, "sleep", lambda s: waits.append(s))
+    clock = [1000.0]
+    monkeypatch.setattr(gm.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(gm.time, "sleep", lambda s: (waits.append(s), clock.__setitem__(0, clock[0] + s)))
     g = gm.Gmail(_FlakySession(fail=3), "https://gmail.test/gmail/v1/users/me", per_second=20)
     assert g.profile()["emailAddress"] == "me@example.com"
-    assert g.gate.rate == 2.5  # halved three times
+    assert g.gate.rate == 5  # 20 -> 10 -> 5: the third reply came within 10 s of the second (one burst)
     assert [w for w in waits if w >= 5] == [5.0, 10.0, 15.0]  # growing waits for a per-minute quota
 
 
@@ -119,9 +121,12 @@ def test_rate_recovers_after_successes():
 
     g = RateGate(20)
     g.slow_down()
+    g.slow_down()  # same burst: counted once
+    assert g.rate == 10
+    g.last_slowdown -= 11  # a later burst
     g.slow_down()
     assert g.rate == 5
-    for _ in range(200):
+    for _ in range(100):
         g.success()
     assert g.rate == 6.25
     for _ in range(5000):
