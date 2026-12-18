@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import csv
+import io
 import json
 import os
 import shutil
@@ -354,7 +356,18 @@ def test_page_in_a_browser(app):
             b.send(f"{d}.enable")
         b.send("Emulation.setDeviceMetricsOverride", width=1300, height=900, deviceScaleFactor=1, mobile=False)
         b.send("Page.navigate", url=c.url + "/")
+        # the page opens on Quick wins, with the storage panel
+        b.wait("document.querySelectorAll('#wins .win').length > 2")
+        assert b.js("!document.querySelector('#tab-wins').classList.contains('hidden')")
+        b.wait("document.querySelectorAll('#st-years .sbar').length > 0 && document.querySelectorAll('#st-domains .sbar').length > 0")
+        b.js("[...document.querySelectorAll('#wins .win')].find(w => w.textContent.includes(\"don't open\")).querySelector('button').click()")
+        b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg-unsub') !== null")
+        assert b.js("document.querySelector('#dlg-unsub').checked") is True
+        b.js("document.querySelector('#dlg-cancel').click()")
+        b.wait("!document.querySelector('#dlg').open", 5)
+        b.js("document.querySelector('.tabs button[data-tab=senders]').click()")
         b.wait("document.querySelectorAll('#senders-table tbody tr').length > 5")
+        assert b.js("document.querySelector('#senders-table a.gmail-link').getAttribute('rel')") == "noopener noreferrer"
         assert b.js("document.querySelector('#demo-banner').classList.contains('hidden')") is False
         assert int(b.js("document.querySelectorAll('#overview .card').length")) == 6
         # tick two senders: the bulk bar appears; open the move dialog
@@ -365,7 +378,13 @@ def test_page_in_a_browser(app):
         b.wait("document.querySelector('#dlg').open")
         b.js("document.querySelector('#dlg-cancel').click()")
         b.wait("!document.querySelector('#dlg').open", 5)  # Cancel closes it even with the required field empty
-        for tab in ("organize", "rules", "largest", "history", "senders"):
+        # group by domain, then back
+        b.js("document.querySelector('#group-by button[data-g=domain]').click()")
+        b.wait("document.querySelectorAll('#domains-table tbody tr').length > 5")
+        assert b.js("document.querySelector('#senders-table').closest('.table-wrap').classList.contains('hidden')")
+        b.js("document.querySelector('#group-by button[data-g=sender]').click()")
+        b.wait("!document.querySelector('#senders-table').closest('.table-wrap').classList.contains('hidden')")
+        for tab in ("organize", "rules", "largest", "history", "wins", "senders"):
             b.js(f"document.querySelector('.tabs button[data-tab={tab}]').click()")
             assert b.js(f"!document.querySelector('#tab-{tab}').classList.contains('hidden')")
         b.js("document.querySelector('.tabs button[data-tab=organize]').click()")
@@ -380,3 +399,39 @@ def test_page_in_a_browser(app):
     finally:
         proc.terminate()
         shutil.rmtree(prof, ignore_errors=True)
+
+
+def test_quick_wins_storage_domains(app):
+    c, acc, _ = app
+    wins = {w["id"]: w for w in c.ok("/api/wins")["wins"]}
+    assert {"ignored-lists", "old-promotions", "inbox-notifications"} <= set(wins)
+    s = c.ok("/api/storage")
+    assert s["total_bytes"] > 0 and s["by_year"] and s["by_category"] and len(s["by_domain"]) <= 10
+    doms = {d["domain"]: d for d in c.ok("/api/domains?sort=size")["domains"]}
+    assert doms["github.com"]["gmail_url"].startswith("https://mail.google.com/mail/?authuser=")
+    assert doms["megastore.com"]["mailing_lists"] == ["deals@megastore.com"] and doms["github.com"]["mailing_lists"] == []
+    senders = c.ok("/api/senders?min_count=1")["senders"]
+    assert all(s["gmail_url"].endswith("#search/from%3A" + s["from_addr"].replace("@", "%40")) for s in senders)
+
+
+def test_apply_a_quick_win_and_undo(app):
+    c, acc, _ = app
+    w = next(x for x in c.ok("/api/wins")["wins"] if x["id"] == "old-promotions")
+    p = c.ok("/api/plan", {"kind": w["action"]["kind"], "target": {"query": w["action"]["query"]}})
+    assert p["count"] > 0
+    r = c.job("/api/apply", {"plan_id": p["plan_id"]})
+    assert r["changed"] == p["count"]
+    assert "old-promotions" not in {x["id"] for x in c.ok("/api/wins")["wins"]}  # done: no longer offered
+    c.job("/api/undo", {"action_id": r["action_id"]})
+    assert "old-promotions" in {x["id"] for x in c.ok("/api/wins")["wins"]}
+
+
+def test_csv_export_needs_the_token(app):
+    c, _, _ = app
+    code, _, _ = c.call("/api/export.csv", token=False)
+    assert code == 403
+    code, raw, headers = c.call("/api/export.csv")
+    assert code == 200 and headers["Content-Type"].startswith("text/csv")
+    assert headers["Content-Disposition"].startswith('attachment; filename="gmail-senders-')
+    rows = list(csv.DictReader(io.StringIO(raw.decode())))
+    assert len(rows) >= 15 and {"sender", "emails", "suggestion"} <= set(rows[0])

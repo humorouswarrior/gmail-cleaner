@@ -23,21 +23,41 @@
   <section id="overview" class="cards" aria-label="Overview"></section>
 
   <nav class="tabs" role="tablist">
-    <button data-tab="senders" class="on" role="tab">Senders</button>
+    <button data-tab="wins" class="on" role="tab">Quick wins</button>
+    <button data-tab="senders" role="tab">Senders</button>
     <button data-tab="organize" role="tab">Organize</button>
     <button data-tab="rules" role="tab">Rules</button>
     <button data-tab="largest" role="tab">Largest</button>
     <button data-tab="history" role="tab">History</button>
   </nav>
 
+  <!-- QUICK WINS -->
+  <section id="tab-wins" class="tab">
+    <p class="muted intro">The biggest clean-ups in this mailbox, largest first. Each one opens a preview; nothing changes until you confirm, and every step can be undone from History.</p>
+    <div id="wins" class="wins"></div>
+    <p id="wins-empty" class="empty hidden">Nothing obvious to clean up. Sync first if you haven't, or browse the Senders tab.</p>
+    <div class="panel storage-panel">
+      <div class="panel-head"><h2>Where the space goes</h2><span id="storage-total" class="muted"></span></div>
+      <div class="three">
+        <div><h3>By year</h3><div id="st-years" class="bars"></div></div>
+        <div><h3>By Gmail category</h3><div id="st-cats" class="bars"></div></div>
+        <div><h3>Top domains</h3><div id="st-domains" class="bars"></div></div>
+      </div>
+    </div>
+  </section>
+
   <!-- SENDERS -->
-  <section id="tab-senders" class="tab">
+  <section id="tab-senders" class="tab hidden">
     <div class="toolbar">
       <input id="f-search" type="search" placeholder="Search senders or subjects">
       <label>Sort <select id="f-sort"><option value="count">Most emails</option><option value="size">Most space</option><option value="unread">Most unread</option><option value="oldest">Quiet longest</option><option value="name">A–Z</option></select></label>
       <label>At least <input id="f-min" type="number" min="1" value="2" class="num"> emails</label>
       <label class="check"><input id="f-subs" type="checkbox"> Mailing lists only</label>
       <label>Quiet for <input id="f-older" type="number" min="0" value="0" class="num"> days</label>
+      <span class="spacer"></span>
+      <span class="muted">Group by</span>
+      <div class="seg" id="group-by" role="radiogroup" aria-label="Group by"><button data-g="sender" class="on">Sender</button><button data-g="domain">Domain</button></div>
+      <button id="export-btn" class="btn" title="Every sender with its numbers and suggestion, as a spreadsheet">Export CSV</button>
     </div>
     <div class="ai-panel">
       <div><b>AI suggestions</b> <span class="muted">classify senders and summarise what they send</span></div>
@@ -56,6 +76,10 @@
     </div>
     <div class="table-wrap"><table class="grid" id="senders-table">
       <thead><tr><th class="cb"><input type="checkbox" id="sel-all" aria-label="Select all"></th><th>Sender</th><th class="r">Emails</th><th class="r">Opened</th><th class="r">Size</th><th>Latest</th><th>Suggestion</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <div class="table-wrap hidden" id="domains-wrap"><table class="grid" id="domains-table">
+      <thead><tr><th>Domain</th><th class="r">Senders</th><th class="r">Emails</th><th class="r">Unread</th><th class="r">Size</th><th>Latest</th><th></th></tr></thead>
       <tbody></tbody>
     </table></div>
     <p id="senders-empty" class="empty hidden">No senders yet. Click <b>Sync</b> to read your mailbox's metadata.</p>

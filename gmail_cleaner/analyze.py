@@ -97,7 +97,7 @@ def classify(r: dict) -> tuple[str, str, str]:
     if r["you_wrote_to"]:
         return "personal", "keep", "you have written to this address"
     if r["starred"]:
-        return "important", "keep", f"{r['starred']} starred message(s)"
+        return "important", "keep", f"{r['starred']} starred message" + ("" if r["starred"] == 1 else "s")
     receipts = sum(bool(RECEIPT.search(s)) for s in r["subjects"])
     if receipts >= max(1, len(r["subjects"]) // 2):
         return "receipts", "archive" if r["inbox"] else "keep", "receipts or orders: worth keeping, not in the inbox"

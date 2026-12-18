@@ -24,7 +24,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, actions, analyze, llm, organize, sync
+from . import __version__, actions, analyze, insights, llm, organize, sync
 from .core import Account
 from .gmail import GmailError
 
@@ -53,6 +53,13 @@ class ApiError(Exception):
 
 
 ENGINE_ERRORS = (actions.ActionError, organize.OrganizeError, llm.LLMError)
+
+
+class Raw:
+    """A non-JSON response (a file download)."""
+
+    def __init__(self, data: bytes, content_type: str, filename: str | None = None):
+        self.data, self.content_type, self.filename = data, content_type, filename
 
 
 # ---------- jobs ----------
@@ -195,6 +202,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _raw(self, r: Raw):
+        self.send_response(200)
+        self.send_header("Content-Type", r.content_type)
+        self.send_header("Content-Length", str(len(r.data)))
+        self.send_header("Cache-Control", "no-store")
+        if r.filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{r.filename}"')
+        self.end_headers()
+        self.wfile.write(r.data)
+
     def _host_ok(self) -> bool:
         host = self.headers.get("Host") or ""
         host = host.split("]")[0] + "]" if host.startswith("[") else host.rsplit(":", 1)[0]
@@ -252,7 +269,10 @@ class Handler(BaseHTTPRequestHandler):
             fn = ROUTES.get((method, u.path[5:]))
             if not fn:
                 raise ApiError(404, "not found")
-            return self._json(fn(self.app, q, body))
+            out = fn(self.app, q, body)
+            if isinstance(out, Raw):
+                return self._raw(out)
+            return self._json(out)
         except ApiError as e:
             self._json({"error": e.msg}, e.code)
         except ENGINE_ERRORS as e:
@@ -300,18 +320,41 @@ def api_job(app: App, q, b):
 
 
 def api_senders(app: App, q, b):
-    return {
-        "senders": analyze.senders(
-            app.store,
-            app.acc.me,
-            search=q.get("search", ""),
-            min_count=_int(q, "min_count", 1),
-            subscriptions_only=q.get("subscriptions_only") in ("1", "true"),
-            older_than_days=_int(q, "older_than_days"),
-            sort=q.get("sort", "count"),
-            limit=min(_int(q, "limit", 500), 2000),
-        )
-    }
+    rows = analyze.senders(
+        app.store,
+        app.acc.me,
+        search=q.get("search", ""),
+        min_count=_int(q, "min_count", 1),
+        subscriptions_only=q.get("subscriptions_only") in ("1", "true"),
+        older_than_days=_int(q, "older_than_days"),
+        sort=q.get("sort", "count"),
+        limit=min(_int(q, "limit", 500), 2000),
+    )
+    for r in rows:
+        r["gmail_url"] = insights.gmail_link(app.acc.me, f"from:{r['from_addr']}")
+    return {"senders": rows}
+
+
+def api_wins(app: App, q, b):
+    return {"wins": insights.quick_wins(app.store, app.acc.me)}
+
+
+def api_storage(app: App, q, b):
+    return insights.storage(app.store, app.acc.me)
+
+
+def api_domains(app: App, q, b):
+    rows = insights.domains(app.store, app.acc.me, sort=q.get("sort", "count"), limit=min(_int(q, "limit", 200), 2000))
+    subscribed = {r["from_addr"] for r in analyze.senders(app.store, app.acc.me, subscriptions_only=True, limit=10000)}
+    for d in rows:
+        d["gmail_url"] = insights.gmail_link(app.acc.me, f"from:{d['domain']}")
+        d["mailing_lists"] = [a for a in d["addresses"] if a in subscribed]
+    return {"domains": rows}
+
+
+def api_export(app: App, q, b):
+    stamp = time.strftime("%Y-%m-%d")
+    return Raw(insights.export_csv(app.store, app.acc.me).encode(), "text/csv; charset=utf-8", f"gmail-senders-{stamp}.csv")
 
 
 def api_sender(app: App, q, b):
@@ -457,6 +500,10 @@ ROUTES = {
     ("GET", "senders"): api_senders,
     ("GET", "sender"): api_sender,
     ("GET", "largest"): api_largest,
+    ("GET", "wins"): api_wins,
+    ("GET", "storage"): api_storage,
+    ("GET", "domains"): api_domains,
+    ("GET", "export.csv"): api_export,
     ("POST", "plan"): api_plan,
     ("POST", "apply"): api_apply,
     ("POST", "undo"): api_undo,

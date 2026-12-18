@@ -2,6 +2,7 @@
 
 gmail-cleaner auth                      sign in (once; see docs/SETUP-GOOGLE.md)
 gmail-cleaner sync                      fetch message metadata (first run: everything; later: changes)
+gmail-cleaner wins                      the biggest clean-ups available (`--apply ID` to do one)
 gmail-cleaner senders --subscriptions   who sends you the most, with suggestions
 gmail-cleaner archive news@shop.com     preview, confirm, apply (undo with `gmail-cleaner undo ID`)
 gmail-cleaner move --domain shop.com --folder Shopping --from all
@@ -18,7 +19,7 @@ import os
 import sys
 import time
 
-from . import __version__, actions, analyze, auth, core, organize, sync
+from . import __version__, actions, analyze, auth, core, insights, organize, sync
 from .gmail import GmailError
 
 DEMO_DIR = os.path.expanduser(os.environ.get("GMAIL_CLEANER_DEMO_DIR", "~/.cache/gmail-cleaner/demo"))
@@ -49,12 +50,7 @@ def dim(t: str) -> str:
 
 
 def human_size(n: int | None) -> str:
-    n = float(n or 0)
-    for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024 or unit == "GB":
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
-        n /= 1024
-    return f"{n:.1f} GB"
+    return insights.human_size(float(n or 0))  # decimal units, the same as the web app
 
 
 def day(ts: int | float | None) -> str:
@@ -216,6 +212,7 @@ def cmd_show(args):
     if flags:
         say("  " + ", ".join(flags))
     say(f"  suggestion: {bold(r['suggestion'])}" + (f" ({r['why']})" if r["why"] else ""))
+    say(f"  in Gmail: {insights.gmail_link(acct.me, 'from:' + sender)}")
     if r.get("ai"):
         say(f"  AI ({r['ai']['model']}): {r['ai']['suggestion']}: {r['ai']['summary']}")
     say("")
@@ -275,10 +272,108 @@ def cmd_action(args):
         return say("Nothing to do.")
     if args.dry_run:
         return say(dim("Dry run: nothing changed."))
-    if not confirm(f"Apply to {len(p.ids)} message(s)?", args.yes):
+    if not confirm(f"Apply to {insights._n(len(p.ids), 'message')}?", args.yes):
         return say("Cancelled.")
     r = actions.apply(acct.gmail, acct.store, p)
-    say(f"Done: {r['changed']} message(s). Undo with: gmail-cleaner undo {r['action_id']}")
+    say(f"Done: {insights._n(r['changed'], 'message')}. Undo with: gmail-cleaner undo {r['action_id']}")
+
+
+# ---------- commands: insights ----------
+
+
+def cmd_wins(args):
+    acct = account(args)
+    wins = insights.quick_wins(acct.store, acct.me)
+    if args.apply:
+        return apply_win(acct, wins, args)
+    if args.json:
+        return emit_json(wins)
+    if not wins:
+        return say("Nothing obvious to clean up (sync first if you haven't).")
+    for w in wins:
+        size = f", {human_size(w['bytes'])}" if w["bytes"] else ""
+        say(f"{bold(w['id']):<{24 if not _colour() else 32}} {w['title']}  ({w['messages']:,} emails{size})")
+        say(dim(f"{'':24} {w['detail']}"))
+    say(dim("\nPreview and apply one with: gmail-cleaner wins --apply ID"))
+
+
+def apply_win(acct, wins, args):
+    w = next((x for x in wins if x["id"] == args.apply), None)
+    if not w:
+        raise CLIError(f"no quick win {args.apply!r} (see `gmail-cleaner wins`)")
+    if not w["action"]:
+        say(w["title"] + ". " + w["detail"])
+        return cmd_largest(argparse.Namespace(**{**vars(args), "limit": 25, "json": False}))
+    a = w["action"]
+    p = actions.plan_query(acct.gmail, acct.store, a["kind"], a["query"]) if a.get("query") else actions.plan(acct.store, a["kind"], a["senders"])
+    unsub = w.get("unsubscribe") and args.unsubscribe
+    show_plan(p)
+    if unsub:
+        say(f"First: unsubscribe from {insights._n(len(w['senders']), 'list')}: " + ", ".join(w["senders"]))
+    if not p.ids and not unsub:
+        return say("Nothing to do.")
+    if args.dry_run:
+        return say(dim("Dry run: nothing changed."))
+    if not confirm("Go ahead?", args.yes):
+        return say("Cancelled.")
+    if unsub:
+        manual = []
+        for s in w["senders"]:
+            try:
+                r = actions.unsubscribe(acct.store, s)
+            except actions.ActionError as e:
+                manual.append(f"{s}: {e}")
+                continue
+            if r["method"] != "one-click" or not r["ok"]:
+                manual.append(f"{s}: " + (r.get("url") or (r.get("mailto") or "").removeprefix("mailto:") or "no link"))
+        say(f"Unsubscribed from {insights._n(len(w['senders']) - len(manual), 'list')} in one click.")
+        for m in manual:
+            say(dim(f"  finish yourself: {m}"))
+    if p.ids:
+        r = actions.apply(acct.gmail, acct.store, p)
+        say(f"Done: {insights._n(r['changed'], 'message')}. Undo with: gmail-cleaner undo {r['action_id']}")
+
+
+def cmd_storage(args):
+    acct = account(args)
+    s = insights.storage(acct.store, acct.me)
+    if args.json:
+        return emit_json(s)
+    say(bold(f"{human_size(s['total_bytes'])} in the local cache"))
+    for title, rows, label, value in (
+        ("By year", s["by_year"], "year", "bytes"),
+        ("By Gmail category", s["by_category"], "category", "bytes"),
+        ("Top domains", s["by_domain"], "domain", "size"),
+    ):
+        say("")
+        top = max([r[value] for r in rows] or [1]) or 1
+        say(bold(title))
+        for r in rows:
+            bar = "█" * max(1, round(24 * r[value] / top))
+            say(f"  {str(r[label] or '?'):<24} {human_size(r[value]):>9}  {bar}")
+
+
+def cmd_domains(args):
+    acct = account(args)
+    rows = insights.domains(acct.store, acct.me, sort=args.sort, limit=args.limit)
+    if args.json:
+        return emit_json(rows)
+    table(
+        [[d["domain"], d["senders"], d["n"], d["unread"], d["inbox"], human_size(d["size"]), day(d["newest"])] for d in rows],
+        ["DOMAIN", "SENDERS", "EMAILS", "UNREAD", "INBOX", "SIZE", "LATEST"],
+        right={1, 2, 3, 4, 5},
+    )
+
+
+def cmd_export(args):
+    acct = account(args)
+    data = insights.export_csv(acct.store, acct.me)
+    if args.output and args.output != "-":
+        with open(args.output, "w", encoding="utf-8", newline="") as f:
+            f.write(data)
+        say(f"Wrote {data.count(chr(10)) - 1} senders to {args.output}")
+    else:
+        sys.stdout.write(data)
 
 
 def cmd_unsubscribe(args):
@@ -346,7 +441,7 @@ def cmd_folder(args):
         say(organize.merge_folders(g, st, src, dst)["description"] + ".")
     elif args.folder_cmd == "delete":
         r = organize.delete_folder(g, st, folder_id(acct, args.name), force=args.force)
-        say(f"Deleted {r['deleted']}; its {r['messages_kept']} message(s) are kept.")
+        say(f"Deleted {r['deleted']}; its {insights._n(r['messages_kept'], 'message')} are kept.")
 
 
 def cmd_organize(args):
@@ -357,7 +452,7 @@ def cmd_organize(args):
     if not structure:
         return say("No suggestions: nothing obvious to file. Run `gmail-cleaner classify` for AI suggestions.")
     for f in structure:
-        say(bold(f"{f['folder']}") + dim(f"  {len(f['senders'])} sender(s), {f['count']} emails"))
+        say(bold(f"{f['folder']}") + dim(f"  {insights._n(len(f['senders']), 'sender')}, {insights._n(f['count'], 'email')}"))
         for s in f["senders"][: args.show]:
             say(f"  {s['address']:<40} {s['count']:>5}  " + dim(s["reason"]))
         if len(f["senders"]) > args.show:
@@ -418,7 +513,7 @@ def cmd_rule(args):
         include_important=args.include_important,
     )
     applied = (r["applied"] or {}).get("changed", 0)
-    say(f"Rule {r['rule_id']} added: {r['description']}. {applied} existing message(s) filed now.")
+    say(f"Rule {r['rule_id']} added: {r['description']}. {insights._n(applied, 'existing message')} filed now.")
 
 
 def cmd_retention(args):
@@ -430,7 +525,7 @@ def cmd_retention(args):
         return say("No rules with a retention period. Add one with --retention DAYS --retention-action archive|trash.")
     for r in res:
         verb = "would" if args.dry_run else "did"
-        line = f"{r['folder']}: {verb} {r['action']} {r['count']} message(s) older than {r['older_than_days']} days"
+        line = f"{r['folder']}: {verb} {r['action']} {insights._n(r['count'], 'message')} older than {r['older_than_days']} days"
         if r.get("action_id"):
             line += f" (undo: gmail-cleaner undo {r['action_id']})"
         say(line)
@@ -466,7 +561,7 @@ def cmd_history(args):
 def cmd_undo(args):
     acct = account(args)
     r = actions.undo(acct.gmail, acct.store, args.id)
-    say(f"Undone: action {r['undone']} ({r['messages']} message(s)).")
+    say(f"Undone: action {r['undone']} ({insights._n(r['messages'], 'message')}).")
 
 
 # ---------- commands: AI ----------
@@ -486,7 +581,7 @@ def cmd_classify(args):
         if not confirm("Send them?", args.yes):
             return say("Cancelled.")
     r = llm.classify(acct.store, rows, backend=args.backend, progress=progress)
-    say(f"Classified {r['classified']} sender(s) with {r['model']}" + (f"; {len(r['failed'])} failed" if r["failed"] else "") + ".")
+    say(f"Classified {insights._n(r['classified'], 'sender')} with {r['model']}" + (f"; {len(r['failed'])} failed" if r["failed"] else "") + ".")
     say(dim("See the suggestions with: gmail-cleaner senders   (or gmail-cleaner organize)"))
 
 
@@ -552,6 +647,19 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=15)
     p = listing(cmd("largest", cmd_largest, "the biggest emails"))
     p.add_argument("--limit", type=int, default=25)
+    p = listing(cmd("wins", cmd_wins, "the biggest clean-ups available; --apply ID to do one"))
+    p.add_argument("--apply", metavar="ID", help="preview and apply this quick win")
+    p.add_argument(
+        "--unsubscribe", action=argparse.BooleanOptionalAction, default=True, help="for mailing-list wins, unsubscribe first (default: yes)"
+    )
+    p.add_argument("--dry-run", action="store_true", help="only show the plan")
+    p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    listing(cmd("storage", cmd_storage, "where the space goes: by year, category and domain"))
+    p = listing(cmd("domains", cmd_domains, "senders grouped by domain"))
+    p.add_argument("--sort", choices=["count", "size", "unread", "name"], default="count")
+    p.add_argument("--limit", type=int, default=50)
+    p = cmd("export", cmd_export, "every sender with numbers and suggestions, as CSV")
+    p.add_argument("-o", "--output", help="file to write (default: standard output)")
 
     for kind, help_ in actions.KINDS.items():
         p = cmd(kind, cmd_action, help_)

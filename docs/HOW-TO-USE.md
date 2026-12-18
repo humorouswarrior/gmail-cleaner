@@ -6,7 +6,7 @@ Contents:
 
 1. [Install and try it](#1-install-and-try-it)
 2. [Connect your Gmail and sync](#2-connect-your-gmail-and-sync)
-3. [Find the clutter](#3-find-the-clutter)
+3. [Find the clutter](#3-find-the-clutter) (quick wins, senders, domains, storage)
 4. [Clean up](#4-clean-up)
 5. [Organise into folders](#5-organise-into-folders)
 6. [Rules and retention](#6-rules-and-retention)
@@ -51,6 +51,33 @@ Then open the web app with `gmail-cleaner serve` (it opens <http://127.0.0.1:877
 
 ## 3. Find the clutter
 
+New here? [Getting started](GETTING-STARTED.md) walks through a first session with screenshots.
+
+### Quick wins
+
+The **Quick wins** tab, the first thing the web app shows (`gmail-cleaner wins` on the command line), lists the biggest clean-ups in your mailbox, largest first:
+
+| Quick win | Proposed action |
+|---|---|
+| mailing lists you open less than a quarter of | unsubscribe, then trash what they sent |
+| mailing lists silent for over a year | trash their mail |
+| promotions older than a year | trash (starred ones kept) |
+| notifications in the inbox | archive |
+| read emails older than 6 months in the inbox | archive |
+| large emails older than a year | review them in Largest; never bulk-trashed, since they may be photos |
+
+Each opens the usual preview, so nothing happens until you confirm, and each is undoable from History. For the first one, the preview names the lists, and a ticked box unsubscribes from them before trashing. Unsubscribing can't be undone; untick the box to only trash.
+
+```bash
+gmail-cleaner wins                         # the list, with numbers and ids
+gmail-cleaner wins --apply old-promotions  # preview, confirm, apply
+gmail-cleaner wins --apply ignored-lists --no-unsubscribe
+```
+
+### Where the space goes
+
+Below the quick wins (`gmail-cleaner storage`): space by year, by Gmail category (Primary, Promotions, Social, Updates, Forums), and the ten sending domains that use the most.
+
 ### By sender
 
 The **Senders** tab (`gmail-cleaner senders`) lists everyone who has emailed you, one row per sender:
@@ -78,7 +105,15 @@ gmail-cleaner senders --subscriptions --older-than 180     # mailing lists silen
 gmail-cleaner show deals@megastore.com                     # one sender: numbers and recent subjects
 ```
 
-In the web app, click a sender to see their recent subjects.
+In the web app, click a sender to see their recent subjects, and to **Protect** them. Every row has an **Open in Gmail** link that opens Gmail on that sender's emails, so you can look before acting.
+
+### By domain
+
+Switch **Group by** to **Domain** (`gmail-cleaner domains`) to see companies rather than addresses: `mail.shop.com`, `news.shop.com` and `shop.com` count as one. Archive, move, trash or unsubscribe from a whole domain at once.
+
+### Export
+
+**Export CSV** (`gmail-cleaner export -o senders.csv`) saves every sender with their numbers, the suggestion and its reason, and the AI labels if you made them: for a spreadsheet, or to keep a record.
 
 ### The largest emails
 
@@ -330,6 +365,10 @@ Run `gmail-cleaner COMMAND --help` for every option. All commands accept `--demo
 | `senders [--search] [--sort] [--min] [--subscriptions] [--older-than] [--limit] [--json]` | senders with suggestions |
 | `show SENDER` | one sender in detail |
 | `largest` | the biggest emails |
+| `wins [--apply ID] [--no-unsubscribe]` | the quick wins, or apply one |
+| `storage` | where the space goes |
+| `domains [--sort]` | senders grouped by domain |
+| `export [-o FILE]` | every sender as CSV |
 | `archive`, `read`, `trash`, `label`, `move` | actions on senders / `--domain` / `--query`; `--folder`, `--from`, `--older-than`, `--include-important`, `--force`, `--dry-run`, `--yes` |
 | `unsubscribe SENDER` | unsubscribe |
 | `filter SENDER [--folder F] [--mark-read]` | future mail skips the inbox |

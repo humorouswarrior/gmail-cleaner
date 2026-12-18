@@ -66,6 +66,9 @@ table.grid { width: 100%; border-collapse: collapse; background: var(--panel); b
 .grid th, .grid td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 .grid th { font-size: 12px; color: var(--muted); font-weight: 600; background: var(--sunken); }
 .grid td.r, .grid th.r { text-align: right; font-variant-numeric: tabular-nums; }
+/* numbers, sizes and dates stay on one line; names and suggestions take the wrapping */
+.grid td.r, .grid td.when, .grid td.r .addr { white-space: nowrap; }
+.grid .gmail-link { white-space: nowrap; }
 .grid th.cb, .grid td.cb { width: 28px; }
 .grid tr.sender { cursor: pointer; }
 .grid tr.sender:hover td { background: var(--sunken); }
@@ -115,3 +118,33 @@ dialog h3 { margin: 0 0 10px; font-size: 16px; }
 .toast button { background: transparent; border: 1px solid var(--bg); color: var(--bg); border-radius: 6px; padding: 3px 9px; cursor: pointer; font: inherit; font-size: 12px; }
 .bar { height: 6px; background: var(--sunken); border-radius: 3px; overflow: hidden; width: 60px; display: inline-block; vertical-align: middle; margin-left: 6px; }
 .bar i { display: block; height: 100%; background: var(--accent); }
+
+/* quick wins */
+.intro { margin: 0 0 12px; }
+.wins { display: grid; gap: 10px; margin-bottom: 16px; }
+.win { display: grid; grid-template-columns: 1fr auto auto; gap: 18px; align-items: center; background: var(--panel); border: 1px solid var(--line);
+  border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 12px 16px; }
+.win h3 { font-size: 15px; margin: 0 0 3px; }
+.win p { margin: 0; font-size: 13px; }
+.win-nums { text-align: right; min-width: 90px; font-variant-numeric: tabular-nums; }
+.win-nums .v { font-size: 18px; font-weight: 600; line-height: 1.1; }
+.win-nums .v.sm { font-size: 13px; font-weight: 500; color: var(--muted); margin-top: 2px; }
+.win-nums .k { color: var(--muted); font-size: 11px; }
+@media (max-width: 700px) { .win { grid-template-columns: 1fr; } .win-nums { text-align: left; } }
+
+/* storage bars */
+.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; }
+.three h3 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 600; }
+@media (max-width: 900px) { .three { grid-template-columns: 1fr; } }
+.bars { display: grid; gap: 5px; }
+.sbar { display: grid; grid-template-columns: 110px 1fr 70px; gap: 8px; align-items: center; font-size: 12px; }
+.bl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.track { height: 8px; background: var(--sunken); border-radius: 4px; overflow: hidden; }
+.fill { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+.bv { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* senders: group-by, gmail links, export */
+.spacer { flex: 1; }
+.gmail-link { font-size: 11px; color: var(--accent); text-decoration: none; white-space: nowrap; margin-left: 4px; }
+.gmail-link:hover { text-decoration: underline; }
+.unsub-opt { margin-top: 10px; padding: 8px 10px; background: var(--sunken); border-radius: 6px; }

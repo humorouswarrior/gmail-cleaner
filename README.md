@@ -10,14 +10,23 @@ pip install git+https://github.com/humorouswarrior/gmail-cleaner
 gmail-cleaner demo          # try it on a made-up mailbox: no Google account needed
 ```
 
-![Senders: who fills the mailbox, with a suggestion and its reason for each](docs/screenshot-senders.png)
+**New to it?** Start with the [step-by-step walkthrough](docs/GETTING-STARTED.md).
+
+![Quick wins: the biggest clean-ups in the mailbox, largest first, with where the space goes](docs/screenshot-quickwins.png)
 
 ## What it does
 
 **Find the clutter**
+- **Quick wins:** the biggest clean-ups in your mailbox, largest first, each one click from a preview:
+  - unsubscribe from the lists you never open;
+  - clear lists that went quiet;
+  - trash promotions older than a year;
+  - archive notifications and old read mail from the inbox.
+- **Where the space goes:** by year, by Gmail category and by sending company.
 - Groups every email by sender, with counts, size, how many you opened, how old they are, and whether the sender offers an unsubscribe link.
 - Suggests what to do with each sender: keep, archive, unsubscribe or trash, with the reason (for example, "you've opened 4% of 160 emails").
-- Lists the largest emails.
+- Groups senders **by domain** (everything from `amazon.com` at once), with an **Open in Gmail** link on every row to check before acting.
+- Lists the largest emails, and exports the sender list to **CSV**.
 - Optional AI: a local model (your own llama.cpp, Ollama or LM Studio) labels each sender as a newsletter, a receipt, a notification, social, personal or work, summarises what they send, and suggests an action. A cloud model is available if you choose it.
 
 **Clean up**
@@ -54,13 +63,14 @@ gmail-cleaner demo          # try it on a made-up mailbox: no Google account nee
    gmail-cleaner serve      # the web app at http://127.0.0.1:8770
    ```
 
-The [user guide](docs/HOW-TO-USE.md) walks through cleaning and organising, in the web app and on the command line.
+The [walkthrough](docs/GETTING-STARTED.md) takes you through a first clean-up step by step; the [user guide](docs/HOW-TO-USE.md) covers every feature, in the web app and on the command line.
 
 ## Documentation
 
 | | |
 |---|---|
-| [How to use it](docs/HOW-TO-USE.md) | the web app and every command, with examples: cleaning, organising, rules, retention, AI, undo |
+| [Getting started](docs/GETTING-STARTED.md) | a step-by-step first clean-up in the web app, with screenshots: no experience needed |
+| [How to use it](docs/HOW-TO-USE.md) | the full reference: the web app and every command, with examples: cleaning, organising, rules, retention, AI, undo |
 | [Connecting Gmail](docs/SETUP-GOOGLE.md) | creating your own Google OAuth client, signing in, staying signed in |
 | [Privacy and safety](docs/PRIVACY-AND-SAFETY.md) | what's read, where it goes, the guardrails, security notes |
 

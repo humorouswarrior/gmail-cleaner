@@ -56,7 +56,7 @@ def test_show_and_largest(run):
     code, out, err = run("show", "nobody@nowhere.example")
     assert code == 1 and "no mail from nobody@nowhere.example" in err
     code, out, _ = run("largest", "--limit", "2")
-    assert "22.9 MB" in out  # the 24,000,000-byte wedding photos
+    assert "24.0 MB" in out  # the 24,000,000-byte wedding photos (decimal units, like the web app)
 
 
 def test_actions_preview_and_confirmation(run):
@@ -204,5 +204,47 @@ def test_not_signed_in_points_to_setup(monkeypatch, tmp_path, capsys):
 
 
 def test_helpers():
-    assert cli.human_size(500) == "500 B" and cli.human_size(2048) == "2.0 KB" and cli.human_size(24_000_000) == "22.9 MB"
+    assert cli.human_size(500) == "500 B" and cli.human_size(2000) == "2.0 KB" and cli.human_size(24_000_000) == "24.0 MB"
     assert cli.day(None) == "-" and len(cli.day(0 or 1_700_000_000)) == 10
+
+
+def test_wins_storage_domains_export(run, tmp_path):
+    code, out, _ = run("wins")
+    assert code == 0 and "ignored-lists" in out and "old-promotions" in out and "--apply ID" in out
+    code, out, _ = run("wins", "--json")
+    assert {w["id"] for w in json.loads(out)} >= {"ignored-lists", "inbox-notifications"}
+    code, out, _ = run("storage")
+    assert code == 0 and "By year" in out and "Top domains" in out and "█" in out
+    code, out, _ = run("domains", "--sort", "size", "--json")
+    rows = json.loads(out)
+    assert rows[0]["size"] >= rows[-1]["size"] and any(r["domain"] == "github.com" for r in rows)
+    code, out, _ = run("domains")
+    assert out.splitlines()[0].split()[:3] == ["DOMAIN", "SENDERS", "EMAILS"]
+    code, out, _ = run("export")
+    assert out.startswith("sender,name,domain,emails") and "news@techweekly.io" in out
+    dest = tmp_path / "senders.csv"
+    code, out, _ = run("export", "-o", str(dest))
+    assert code == 0 and dest.read_text().startswith("sender,") and "Wrote" in out
+    code, out, _ = run("show", "news@techweekly.io")
+    assert "in Gmail: https://mail.google.com/mail/?authuser=" in out
+
+
+def test_apply_a_quick_win_and_undo(run):
+    run("sync")
+    code, out, err = run("wins", "--apply", "ignored-lists")
+    assert code == 1 and "--yes" in err  # not confirmed without a terminal
+    code, out, _ = run("wins", "--apply", "ignored-lists", "--dry-run")
+    assert "First: unsubscribe from" in out and "Dry run" in out
+    code, out, _ = run("wins", "--apply", "ignored-lists", "--yes")
+    assert code == 0 and "Unsubscribed from" in out and "Done:" in out
+    aid = int(out.rsplit("undo ", 1)[1].split()[0])
+    _, store = mailbox()
+    assert not store.message_ids("news@techweekly.io")  # trashed
+    code, out, _ = run("undo", str(aid))
+    assert code == 0 and store.message_ids("news@techweekly.io")
+    code, out, _ = run("wins", "--apply", "inbox-notifications", "--no-unsubscribe", "--yes")
+    assert code == 0 and "Done:" in out and "Unsubscribed" not in out
+    code, out, _ = run("wins", "--apply", "big-old")
+    assert code == 0 and "SIZE" in out  # a review, not an action: shows the largest emails
+    code, _, err = run("wins", "--apply", "nope")
+    assert code == 1 and "no quick win" in err

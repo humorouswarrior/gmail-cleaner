@@ -27,6 +27,20 @@ class GmailError(Exception):
         self.status = status
 
 
+def explain(status: int, msg: str) -> str:
+    """Gmail's error, plus what to do about the common ones on a real account."""
+    low = msg.lower()
+    if status == 401:
+        return msg + " (the sign-in is no longer valid: run `gmail-cleaner auth`)"
+    if "insufficient" in low and ("permission" in low or "scope" in low):
+        return msg + " (the sign-in lacks a permission the tool needs: run `gmail-cleaner auth` and allow both)"
+    if "has not been used in project" in low or "is disabled" in low or "accessnotconfigured" in low:
+        return msg + " (turn on the Gmail API in your Google Cloud project: docs/SETUP-GOOGLE.md, step 2)"
+    if status == 429 or "quota" in low:
+        return msg + " (Gmail's rate limit: wait a minute and try again)"
+    return msg
+
+
 class HistoryExpired(Exception):
     """The stored historyId is too old for an incremental sync: do a full one."""
 
@@ -79,7 +93,7 @@ class Gmail:
                     msg = r.json().get("error", {}).get("message", r.text)
                 except ValueError:
                     msg = r.text
-                raise GmailError(r.status_code, msg[:300])
+                raise GmailError(r.status_code, explain(r.status_code, msg)[:400])
             return r.json() if r.content else {}
         raise GmailError(0, "unreachable")
 

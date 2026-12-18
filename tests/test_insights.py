@@ -1,0 +1,66 @@
+"""Quick wins, storage, domains, links, export; and the fake Gmail's search, which they rely on."""
+
+import csv
+import io
+
+import pytest
+
+from gmail_cleaner import actions, fake, insights
+from gmail_cleaner.gmail import GmailError, explain
+from tests.test_engine import env, template  # noqa: F401  (shared fixtures)
+
+
+def test_quick_wins(env):  # noqa: F811
+    mb, g, store = env
+    wins = {w["id"]: w for w in insights.quick_wins(store, fake.ME)}
+    assert set(wins) >= {"ignored-lists", "dead-lists", "old-promotions", "inbox-notifications", "big-old"}
+    assert "news@techweekly.io" in wins["ignored-lists"]["senders"] and wins["ignored-lists"]["unsubscribe"]
+    assert "hello@designletter.co" not in wins["ignored-lists"]["senders"]  # a list you read
+    assert wins["dead-lists"]["senders"] == ["updates@oldforum.net"]
+    assert "notifications@github.com" in wins["inbox-notifications"]["senders"]
+    assert wins["big-old"]["action"] is None  # big attachments are reviewed, never bulk-trashed
+    for w in wins.values():  # nobody you write to, nothing protected
+        assert "alex.morgan@gmail.com" not in w.get("senders", [])
+    sizes = [w["bytes"] for w in insights.quick_wins(store, fake.ME)]
+    assert sizes == sorted(sizes, reverse=True)
+
+
+def test_quick_win_queries_match_what_they_promise(env):  # noqa: F811
+    mb, g, store = env
+    w = next(x for x in insights.quick_wins(store, fake.ME) if x["id"] == "old-promotions")
+    p = actions.plan_query(g, store, w["action"]["kind"], w["action"]["query"])
+    assert len(p.ids) + p.skipped["starred"] + p.skipped["important"] == w["messages"]
+    assert all("CATEGORY_PROMOTIONS" in mb.messages[i]["labelIds"] for i in p.ids)
+
+
+def test_fake_gmail_refuses_unknown_search_terms(env):  # noqa: F811
+    _, g, _ = env
+    with pytest.raises(GmailError, match="Invalid search term"):
+        list(g.list_ids(query="has:attachment"))
+    assert list(g.list_ids(query="in:inbox -is:unread older_than:6m"))  # supported terms work
+
+
+def test_storage_and_domains(env):  # noqa: F811
+    _, _, store = env
+    s = insights.storage(store, fake.ME)
+    assert s["total_bytes"] > 0 and s["by_year"] and s["by_category"][0]["bytes"] >= s["by_category"][-1]["bytes"]
+    assert sum(y["messages"] for y in s["by_year"]) == store.count() - len(store.message_ids(fake.ME))
+    d = {x["domain"]: x for x in insights.domains(store, fake.ME)}
+    assert d["github.com"]["n"] == 300 and d["cloud.com"]["addresses"] == ["no-reply@accounts.cloud.com"]
+    assert insights.base_domain("mail.news.shop.com") == "shop.com"
+    assert insights.base_domain("mail.shop.co.uk") == "shop.co.uk"
+
+
+def test_gmail_link_and_export(env):  # noqa: F811
+    _, _, store = env
+    link = insights.gmail_link("me@example.com", "from:a@b.com")
+    assert link == "https://mail.google.com/mail/?authuser=me%40example.com#search/from%3Aa%40b.com"
+    rows = list(csv.DictReader(io.StringIO(insights.export_csv(store, fake.ME))))
+    assert len(rows) >= 15 and rows[0]["sender"] and rows[0]["suggestion"]
+
+
+def test_errors_say_what_to_do():
+    assert "gmail-cleaner auth" in explain(403, "Request had insufficient authentication scopes.")
+    assert "step 2" in explain(403, "Gmail API has not been used in project 123 before or it is disabled.")
+    assert "gmail-cleaner auth" in explain(401, "Invalid Credentials")
+    assert explain(400, "Bad thing") == "Bad thing"

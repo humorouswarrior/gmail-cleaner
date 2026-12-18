@@ -52,7 +52,8 @@ class Plan:
             what = f'move to "{self.label}" from ' + {"INBOX": "the inbox", ALL_MAIL: "all mail (out of every other folder)"}.get(
                 self.source, f"folder {self.source}"
             )
-        s = f"{len(self.ids)} message(s) from {len(self.senders) - len(self.refused)} sender(s): {what}"
+        n, k = len(self.ids), len(self.senders) - len(self.refused)
+        s = f"{n:,} message{'' if n == 1 else 's'} from {k} sender{'' if k == 1 else 's'}: {what}"
         notes = [f"{n} {why} skipped" for why, n in self.skipped.items() if n]
         notes += [f"{a}: {why}" for a, why in self.refused.items()]
         return s + ("; " + "; ".join(notes) if notes else "")

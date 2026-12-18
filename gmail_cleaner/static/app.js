@@ -4,7 +4,8 @@
 const TOKEN = document.querySelector('meta[name="gc-token"]').content;
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const S = { status: null, senders: [], selected: new Set(), folders: [], ai: localStorage.getItem("gc-ai") || "local", open: new Set() };
+const S = { status: null, senders: [], domains: [], selected: new Set(), folders: [], ai: localStorage.getItem("gc-ai") || "local", open: new Set(),
+  groupBy: "sender" };
 
 function h(tag, attrs = {}, ...kids) {
   const e = document.createElement(tag);
@@ -137,14 +138,15 @@ function renderSenders() {
     const pct = Math.round(s.read_rate * 100);
     const sug = h("td", {}, badge(s.suggestion, s.suggestion), s.ai ? badge(s.ai.suggestion, "AI: " + s.ai.suggestion, "ai") : null,
       h("div", { class: "why" }, s.ai ? s.ai.summary : s.why));
-    rows.push(h("tr", { class: "sender", "data-addr": s.from_addr, onclick: (e) => { if (!e.target.closest("input,button")) toggleDetail(s.from_addr); } },
+    rows.push(h("tr", { class: "sender", "data-addr": s.from_addr, onclick: (e) => { if (!e.target.closest("input,button,a")) toggleDetail(s.from_addr); } },
       h("td", { class: "cb" }, h("input", { type: "checkbox", checked: sel, "aria-label": "Select " + s.from_addr,
         onchange: (e) => { e.target.checked ? S.selected.add(s.from_addr) : S.selected.delete(s.from_addr); renderBulk(); } })),
-      h("td", {}, h("div", { class: "name" }, s.name || s.from_addr, s.protected ? " 🔒" : ""), h("div", { class: "addr" }, s.from_addr)),
+      h("td", {}, h("div", { class: "name" }, s.name || s.from_addr, s.protected ? " 🔒" : ""),
+        h("div", { class: "addr" }, s.from_addr, " ", gmailLink(s.gmail_url))),
       h("td", { class: "r" }, fmtN(s.n), s.inbox ? h("div", { class: "addr" }, fmtN(s.inbox) + " in inbox") : null),
       h("td", { class: "r" }, pct + "%"),
       h("td", { class: "r" }, fmtSize(s.size)),
-      h("td", {}, fmtDate(s.newest)),
+      h("td", { class: "when" }, fmtDate(s.newest)),
       sug,
       h("td", { class: "row-actions" },
         h("button", { class: "btn sm", onclick: () => act("archive", [s.from_addr]) }, "Archive"),
@@ -180,24 +182,64 @@ function renderBulk() {
 }
 
 // ---------- plan → confirm → apply ----------
-async function planApply(body) {
+function gmailLink(url) {
+  return url ? h("a", { class: "gmail-link", href: url, target: "_blank", rel: "noopener noreferrer", title: "Open these emails in Gmail" }, "Open in Gmail ↗") : null;
+}
+
+async function unsubscribeMany(senders) {
+  // one-click where the sender supports it; the rest are listed with their link or address
+  const manual = [];
+  let done = 0, failed = 0;
+  for (const s of senders) {
+    try {
+      const r = await api("unsubscribe", { sender: s });
+      if (r.method === "one-click") r.ok ? done++ : (failed++, manual.push({ s, url: r.url }));
+      else manual.push({ s, url: r.url, mailto: r.mailto });
+    } catch (e) { failed++; manual.push({ s, error: e.message }); }
+  }
+  return { done, failed, manual };
+}
+
+function showUnsubscribeResults(res) {
+  if (!res.manual.length) return;
+  ask("Finish unsubscribing", [h("p", {}, `${res.done} unsubscribed in one click. These need you to confirm on their side:`),
+    h("ul", { class: "plan-notes" }, res.manual.map((m) => h("li", {}, m.s + ": ",
+      m.url ? h("a", { href: m.url, target: "_blank", rel: "noopener noreferrer" }, "open their unsubscribe page") :
+      m.mailto ? h("code", {}, m.mailto.replace(/^mailto:/, "")) : (m.error || "no link"))))], null);
+}
+
+async function planApply(body, opts = {}) {
   let p;
   try { p = await api("plan", body); } catch (e) { return toast(e.message); }
-  const notes = Object.entries(p.skipped || {}).filter(([, n]) => n).map(([why, n]) => `${fmtN(n)} ${why} message(s) left alone`);
+  const unsub = opts.unsubscribe && opts.unsubscribe.length
+    ? h("input", { type: "checkbox", checked: true, id: "dlg-unsub" }) : null;
+  const notes = Object.entries(p.skipped || {}).filter(([, n]) => n).map(([why, n]) => `${fmtN(n)} ${why} message${n === 1 ? "" : "s"} left alone`);
+  const who = (p.senders || []).filter((s) => !s.startsWith("search:") && !(p.refused || {})[s]);
   for (const [who, why] of Object.entries(p.refused || {})) notes.push(`${who}: ${why}`);
   const danger = p.kind === "trash";
   const ok = await ask(p.count ? "Preview" : "Nothing to change",
     [h("div", { class: "plan-count" }, fmtN(p.count) + " message" + (p.count === 1 ? "" : "s")), h("p", {}, p.description),
+      who.length > 1 ? h("p", { class: "muted small" }, "From: " + who.slice(0, 8).join(", ") + (who.length > 8 ? ` and ${who.length - 8} more` : "")) : null,
       notes.length ? h("ul", { class: "plan-notes" }, notes.map((n) => h("li", {}, n))) : null,
-      danger && p.count ? h("p", { class: "muted small" }, "They go to Gmail's Trash and can be restored for 30 days, or undone from History.") : null],
-    p.count ? (danger ? "Move to Trash" : "Apply") : null, danger);
+      danger && p.count ? h("p", { class: "muted small" }, "They go to Gmail's Trash and can be restored for 30 days, or undone from History.") : null,
+      unsub ? h("label", { class: "check unsub-opt" }, unsub, `Also unsubscribe from these ${opts.unsubscribe.length} list${opts.unsubscribe.length === 1 ? "" : "s"} first (can't be undone)`) : null],
+    p.count || unsub ? (danger ? "Move to Trash" : "Apply") : null, danger);
   if (!ok) return;
-  const r = await runJob(api("apply", { plan_id: p.plan_id }));
-  if (r) {
-    toast(`Done: ${fmtN(r.changed)} message(s)`, r.action_id ? { label: "Undo", fn: () => undo(r.action_id) } : null);
-    S.selected.clear();
-    await refreshAll();
+  let unsubRes = null;
+  if (unsub && unsub.checked) {
+    $("#job").classList.remove("hidden");
+    $("#job-text").textContent = `Unsubscribing from ${opts.unsubscribe.length} lists…`;
+    unsubRes = await unsubscribeMany(opts.unsubscribe);
+    $("#job").classList.add("hidden");
   }
+  const r = p.count ? await runJob(api("apply", { plan_id: p.plan_id })) : null;
+  const parts = [];
+  if (unsubRes) parts.push(`unsubscribed from ${unsubRes.done}`);
+  if (r) parts.push(`${fmtN(r.changed)} message(s) done`);
+  if (parts.length) toast("Done: " + parts.join(", "), r && r.action_id ? { label: "Undo", fn: () => undo(r.action_id) } : null);
+  if (unsubRes) showUnsubscribeResults(unsubRes);
+  S.selected.clear();
+  await refreshAll();
 }
 const act = (kind, senders, extra = {}) => planApply({ kind, target: { senders }, ...extra });
 
@@ -383,9 +425,97 @@ async function refreshHistory() {
   $("#history-empty").classList.toggle("hidden", acts.length > 0);
 }
 
+// ---------- quick wins, storage ----------
+async function loadWins() {
+  const wins = (await api("wins")).wins;
+  $("#wins").replaceChildren(...wins.map((w) => h("div", { class: "win" },
+    h("div", { class: "win-main" }, h("h3", {}, w.title), h("p", { class: "muted" }, w.detail)),
+    h("div", { class: "win-nums" }, h("div", { class: "v" }, fmtN(w.messages)), h("div", { class: "k" }, w.messages === 1 ? "email" : "emails"),
+      w.bytes ? h("div", { class: "v sm" }, fmtSize(w.bytes)) : null),
+    h("button", { class: "btn primary", onclick: () => reviewWin(w) }, w.action ? "Review" : "Show me"))));
+  $("#wins-empty").classList.toggle("hidden", wins.length > 0);
+}
+function showTab(name) { $$(".tabs button").find((b) => b.dataset.tab === name).click(); }
+function reviewWin(w) {
+  if (!w.action) return showTab("largest");
+  const target = w.action.query ? { query: w.action.query } : { senders: w.action.senders };
+  planApply({ kind: w.action.kind, target }, { unsubscribe: w.unsubscribe ? w.senders : null });
+}
+function bars(el, rows, label, value) {
+  const max = Math.max(1, ...rows.map(value));
+  el.replaceChildren(...(rows.length ? rows.map((r) => {
+    const fill = h("span", { class: "fill" });
+    fill.style.width = Math.max(1, (100 * value(r)) / max) + "%"; // CSSOM: allowed by the CSP, unlike style attributes
+    return h("div", { class: "sbar" }, h("span", { class: "bl", title: label(r) }, label(r)), h("span", { class: "track" }, fill), h("span", { class: "bv" }, fmtSize(value(r))));
+  }) : [h("p", { class: "muted small" }, "No data yet.")]));
+}
+async function loadStorage() {
+  const s = await api("storage");
+  $("#storage-total").textContent = fmtSize(s.total_bytes) + " in this cache";
+  bars($("#st-years"), s.by_year, (r) => r.year || "?", (r) => r.bytes);
+  bars($("#st-cats"), s.by_category, (r) => r.category, (r) => r.bytes);
+  bars($("#st-domains"), s.by_domain, (r) => r.domain, (r) => r.size);
+}
+
+// ---------- domains view ----------
+async function loadDomains() {
+  const sort = { count: "count", size: "size", unread: "unread", name: "name" }[$("#f-sort").value] || "count";
+  S.domains = (await api("domains?sort=" + sort)).domains;
+  renderDomains();
+}
+function renderDomains() {
+  const q = $("#f-search").value.trim().toLowerCase(), min = parseInt($("#f-min").value || "1", 10);
+  const rows = S.domains.filter((d) => d.n >= min && (!q || d.domain.includes(q) || d.addresses.some((a) => a.includes(q))));
+  $("#domains-table tbody").replaceChildren(...rows.map((d) => h("tr", {},
+    h("td", {}, h("div", { class: "name" }, d.domain), h("div", { class: "addr" }, d.addresses.slice(0, 3).join(", ") + (d.addresses.length > 3 ? ` +${d.addresses.length - 3}` : ""), " ", gmailLink(d.gmail_url))),
+    h("td", { class: "r" }, fmtN(d.senders)),
+    h("td", { class: "r" }, fmtN(d.n), d.inbox ? h("div", { class: "addr" }, fmtN(d.inbox) + " in inbox") : null),
+    h("td", { class: "r" }, fmtN(d.unread)),
+    h("td", { class: "r" }, fmtSize(d.size)),
+    h("td", {}, fmtDate(d.newest)),
+    h("td", { class: "row-actions" },
+      h("button", { class: "btn sm", onclick: () => planApply({ kind: "archive", target: { domain: d.domain } }) }, "Archive"),
+      h("button", { class: "btn sm", onclick: () => moveDialog({ domain: d.domain }) }, "Move"),
+      d.mailing_lists.length ? h("button", { class: "btn sm", onclick: () => unsubscribeDomain(d) }, "Unsubscribe all") : null,
+      h("button", { class: "btn sm danger", onclick: () => planApply({ kind: "trash", target: { domain: d.domain } }) }, "Trash")))));
+  $("#senders-empty").classList.toggle("hidden", S.domains.length > 0);
+}
+async function unsubscribeDomain(d) {
+  const n = d.mailing_lists.length;
+  if (!(await ask("Unsubscribe", [h("p", {}, `Unsubscribe from ${n} mailing list${n === 1 ? "" : "s"} at ${d.domain}: ${d.mailing_lists.join(", ")}?`),
+    h("p", { class: "muted small" }, "Past mail is not touched. An unsubscribe can't be undone from here.")], "Unsubscribe"))) return;
+  const res = await unsubscribeMany(d.mailing_lists);
+  toast(`Unsubscribed from ${res.done}` + (res.manual.length ? `; ${res.manual.length} need a step on their side` : ""));
+  showUnsubscribeResults(res);
+  refreshHistory();
+}
+function setGroupBy(g) {
+  S.groupBy = g;
+  $$("#group-by button").forEach((b) => b.classList.toggle("on", b.dataset.g === g));
+  const dom = g === "domain";
+  $("#senders-table").closest(".table-wrap").classList.toggle("hidden", dom);
+  $("#domains-wrap").classList.toggle("hidden", !dom);
+  $("#bulk").classList.toggle("hidden", dom || S.selected.size === 0);
+  $("#f-subs").closest("label").classList.toggle("hidden", dom);
+  dom ? loadDomains() : loadSenders();
+}
+function reloadList() { return S.groupBy === "domain" ? loadDomains() : loadSenders(); }
+
+async function exportCsv() {
+  const r = await fetch("/api/export.csv", { headers: { "X-GC-Token": TOKEN } });
+  if (!r.ok) return toast("Export failed: " + r.status);
+  const name = (r.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || "gmail-senders.csv";
+  const url = URL.createObjectURL(await r.blob());
+  const a = h("a", { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
 async function refreshAll() {
   await refreshStatus();
-  await Promise.all([loadSenders(), loadFolders(), loadRules(), loadLargest(), refreshHistory()]);
+  await Promise.all([reloadList(), loadFolders(), loadRules(), loadLargest(), refreshHistory(), loadWins(), loadStorage()]);
 }
 
 // ---------- wiring ----------
@@ -403,8 +533,10 @@ $$(".tabs button").forEach((b) => b.onclick = () => {
 });
 $("#sync-btn").onclick = () => sync(false);
 let searchT;
-$("#f-search").oninput = () => { clearTimeout(searchT); searchT = setTimeout(loadSenders, 250); };
-for (const id of ["#f-sort", "#f-min", "#f-subs", "#f-older"]) $(id).onchange = loadSenders;
+$("#f-search").oninput = () => { clearTimeout(searchT); searchT = setTimeout(reloadList, 250); };
+for (const id of ["#f-sort", "#f-min", "#f-subs", "#f-older"]) $(id).onchange = reloadList;
+$$("#group-by button").forEach((b) => b.onclick = () => setGroupBy(b.dataset.g));
+$("#export-btn").onclick = exportCsv;
 $("#sel-all").onchange = (e) => { S.senders.forEach((s) => e.target.checked ? S.selected.add(s.from_addr) : S.selected.delete(s.from_addr)); renderSenders(); };
 $("#bulk-clear").onclick = () => { S.selected.clear(); renderSenders(); };
 $$("[data-bulk]").forEach((b) => b.onclick = () => {

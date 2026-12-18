@@ -235,17 +235,43 @@ def synthetic_mailbox(mb: Mailbox | None = None, seed: int = 7, now: float | Non
     return mb
 
 
+class UnsupportedQuery(ValueError):
+    pass
+
+
 def _match(m: dict, q: str, now: float) -> bool:
-    """A tiny subset of Gmail search: from:x and older_than:Nd|m|y."""
-    for term in q.split():
-        if term.startswith("from:") and term[5:].lower() not in json.dumps(m["payload"]["headers"]).lower():
+    """The subset of Gmail search the tool and its tests use. An unknown term is refused (as an error), so a
+    search the fake doesn't understand can never silently match every message."""
+    labels = set(m["labelIds"])
+    for raw in q.split():
+        neg = raw.startswith("-")
+        term = raw[1:] if neg else raw
+        key, _, val = term.partition(":")
+        val = val.lower()
+        if key == "from":
+            ok = val in json.dumps(m["payload"]["headers"]).lower()
+        elif key in ("older_than", "newer_than"):
+            mo = re.fullmatch(r"(\d+)([dmy])", val)
+            if not mo:
+                raise UnsupportedQuery(raw)
+            age = int(mo.group(1)) * {"d": 1, "m": 30, "y": 365}[mo.group(2)] * DAY
+            old = int(m["internalDate"]) / 1000 < now - age
+            ok = old if key == "older_than" else not old
+        elif key == "category":
+            ok = f"CATEGORY_{val.upper()}" in labels
+        elif key == "in":
+            ok = val.upper() in labels
+        elif key == "is":
+            ok = {"unread": "UNREAD", "starred": "STARRED", "important": "IMPORTANT"}.get(val, "?") in labels
+        elif key == "larger":
+            mo = re.fullmatch(r"(\d+)([km]?)", val)
+            if not mo:
+                raise UnsupportedQuery(raw)
+            ok = m["sizeEstimate"] > int(mo.group(1)) * {"": 1, "k": 1000, "m": 1_000_000}[mo.group(2)]
+        else:
+            raise UnsupportedQuery(raw)
+        if ok == neg:
             return False
-        if term.startswith("older_than:"):
-            mo = re.fullmatch(r"(\d+)([dmy])", term[11:])
-            if mo:
-                age = int(mo.group(1)) * {"d": 1, "m": 30, "y": 365}[mo.group(2)] * DAY
-                if int(m["internalDate"]) / 1000 > now - age:
-                    return False
     return True
 
 
@@ -279,11 +305,14 @@ def make_handler(mb: Mailbox):
                     return self._send(200, {"emailAddress": ME, "messagesTotal": len(mb.messages), "historyId": str(mb.history_id)})
                 if p == "/messages":
                     query = q.get("q", [""])[0]
-                    ids = [
-                        m
-                        for m in sorted(mb.messages.values(), key=lambda m: -int(m["internalDate"]))
-                        if not {"TRASH", "SPAM"} & set(m["labelIds"]) and _match(m, query, time.time())
-                    ]
+                    try:
+                        ids = [
+                            m
+                            for m in sorted(mb.messages.values(), key=lambda m: -int(m["internalDate"]))
+                            if not {"TRASH", "SPAM"} & set(m["labelIds"]) and _match(m, query, time.time())
+                        ]
+                    except UnsupportedQuery as e:
+                        return self._send(400, {"error": {"code": 400, "message": f"Invalid search term (fake Gmail): {e}"}})
                     if "labelIds" in q:
                         ids = [m for m in ids if q["labelIds"][0] in m["labelIds"]]
                     size = int(q.get("maxResults", ["100"])[0])
