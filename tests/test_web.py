@@ -342,7 +342,7 @@ def test_page_in_a_browser(app):
     )
     try:
         pf = os.path.join(prof, "DevToolsActivePort")
-        end = time.time() + 30
+        end = time.time() + (90 if os.environ.get("CI") else 30)  # a cold CI runner can take a while to start Chrome
         while not (os.path.exists(pf) and open(pf).read().strip()):
             if proc.poll() is not None:
                 raise AssertionError("browser exited: " + proc.stderr.read().decode(errors="replace")[-500:])
