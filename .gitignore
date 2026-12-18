@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+# never commit Google credentials, tokens or mail caches
+credentials.json
+token.json
+*.sqlite3
+*.sqlite3-*

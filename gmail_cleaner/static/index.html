@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="gc-token" content="__GC_TOKEN__">
+<title>Gmail Cleaner</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:,">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo" aria-hidden="true"></span><b>Gmail Cleaner</b><span id="who" class="muted"></span></div>
+  <div class="top-actions">
+    <span id="job" class="job hidden" role="status"><span class="spin"></span><span id="job-text"></span></span>
+    <button id="sync-btn" class="btn">Sync</button>
+    <button id="theme-btn" class="btn ghost" title="Light / dark" aria-label="Switch theme">Theme</button>
+  </div>
+</header>
+<div id="demo-banner" class="banner hidden">Demo mailbox: synthetic mail on a fake Gmail server. Nothing here touches a real account.</div>
+
+<main>
+  <section id="overview" class="cards" aria-label="Overview"></section>
+
+  <nav class="tabs" role="tablist">
+    <button data-tab="senders" class="on" role="tab">Senders</button>
+    <button data-tab="organize" role="tab">Organize</button>
+    <button data-tab="rules" role="tab">Rules</button>
+    <button data-tab="largest" role="tab">Largest</button>
+    <button data-tab="history" role="tab">History</button>
+  </nav>
+
+  <!-- SENDERS -->
+  <section id="tab-senders" class="tab">
+    <div class="toolbar">
+      <input id="f-search" type="search" placeholder="Search senders or subjects">
+      <label>Sort <select id="f-sort"><option value="count">Most emails</option><option value="size">Most space</option><option value="unread">Most unread</option><option value="oldest">Quiet longest</option><option value="name">A–Z</option></select></label>
+      <label>At least <input id="f-min" type="number" min="1" value="2" class="num"> emails</label>
+      <label class="check"><input id="f-subs" type="checkbox"> Mailing lists only</label>
+      <label>Quiet for <input id="f-older" type="number" min="0" value="0" class="num"> days</label>
+    </div>
+    <div class="ai-panel">
+      <div><b>AI suggestions</b> <span class="muted">classify senders and summarise what they send</span></div>
+      <div class="seg" id="ai-backend" role="radiogroup"><button data-b="local" class="on">Local model</button><button data-b="cloud">Cloud</button></div>
+      <button id="ai-run" class="btn">Classify top senders</button>
+      <span id="ai-note" class="muted small"></span>
+    </div>
+    <div id="bulk" class="bulk hidden">
+      <span id="bulk-count"></span>
+      <button class="btn" data-bulk="archive">Archive</button>
+      <button class="btn" data-bulk="read">Mark read</button>
+      <button class="btn" data-bulk="move">Move to…</button>
+      <button class="btn" data-bulk="label">Label…</button>
+      <button class="btn danger" data-bulk="trash">Trash</button>
+      <button class="btn ghost" id="bulk-clear">Clear</button>
+    </div>
+    <div class="table-wrap"><table class="grid" id="senders-table">
+      <thead><tr><th class="cb"><input type="checkbox" id="sel-all" aria-label="Select all"></th><th>Sender</th><th class="r">Emails</th><th class="r">Opened</th><th class="r">Size</th><th>Latest</th><th>Suggestion</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p id="senders-empty" class="empty hidden">No senders yet. Click <b>Sync</b> to read your mailbox's metadata.</p>
+  </section>
+
+  <!-- ORGANIZE -->
+  <section id="tab-organize" class="tab hidden">
+    <div class="two">
+      <div class="panel">
+        <div class="panel-head"><h2>Folders</h2></div>
+        <form id="folder-create" class="row"><input id="folder-name" placeholder="New folder, e.g. Shopping/Amazon" required><button class="btn">Create</button></form>
+        <ul id="folder-tree" class="tree"></ul>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h2>Move mail</h2></div>
+        <form id="move-form" class="form">
+          <label>What <select id="mv-target"><option value="domain">Everything from a domain</option><option value="query">A Gmail search</option><option value="senders">Senders (comma-separated)</option></select></label>
+          <input id="mv-value" placeholder="amazon.com" required>
+          <label>From <select id="mv-source"></select></label>
+          <label>To folder <input id="mv-to" list="folder-list" placeholder="Shopping/Amazon" required></label>
+          <label class="check"><input id="mv-important" type="checkbox"> Include mail Gmail marked important</label>
+          <button class="btn primary">Preview move</button>
+        </form>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Suggested structure</h2><span class="muted">From your senders; edit folder names, untick senders, then apply.</span>
+        <button id="st-load" class="btn">Suggest folders</button></div>
+      <div id="structure"></div>
+      <div id="st-actions" class="row hidden">
+        <label class="check"><input id="st-skip" type="checkbox" checked> Take filed mail out of the inbox</label>
+        <label class="check"><input id="st-filters" type="checkbox" checked> Also file new mail (Gmail filters)</label>
+        <button id="st-apply" class="btn primary">Apply structure</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- RULES -->
+  <section id="tab-rules" class="tab hidden">
+    <div class="panel">
+      <div class="panel-head"><h2>Add a rule</h2><span class="muted">Files existing mail now, and new mail through a Gmail filter.</span></div>
+      <form id="rule-form" class="form grid-form">
+        <label>Match <select id="r-match"><option value="sender">Sender</option><option value="domain">Domain</option><option value="query">Gmail search</option></select></label>
+        <label>Pattern <input id="r-pattern" placeholder="news@example.com" required></label>
+        <label>Folder <input id="r-folder" list="folder-list" placeholder="Newsletters"></label>
+        <label class="check"><input id="r-skip" type="checkbox" checked> Skip the inbox</label>
+        <label class="check"><input id="r-read" type="checkbox"> Mark read</label>
+        <label>Clean up after <input id="r-days" type="number" min="0" placeholder="days" class="num"> days by
+          <select id="r-ret"><option value="archive">archiving</option><option value="trash">moving to Trash</option></select></label>
+        <button class="btn primary">Add rule</button>
+      </form>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Rules</h2><button id="ret-preview" class="btn">Preview clean-up</button></div>
+      <table class="grid" id="rules-table"><thead><tr><th>Match</th><th>Pattern</th><th>Folder</th><th>Inbox</th><th>Clean-up</th><th></th></tr></thead><tbody></tbody></table>
+      <p id="rules-empty" class="empty hidden">No rules yet.</p>
+      <div id="retention"></div>
+    </div>
+  </section>
+
+  <!-- LARGEST -->
+  <section id="tab-largest" class="tab hidden">
+    <div class="table-wrap"><table class="grid" id="largest-table"><thead><tr><th>Subject</th><th>From</th><th class="r">Size</th><th>Date</th></tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <!-- HISTORY -->
+  <section id="tab-history" class="tab hidden">
+    <table class="grid" id="history-table"><thead><tr><th>When</th><th>Action</th><th>Details</th><th class="r">Messages</th><th></th></tr></thead><tbody></tbody></table>
+    <p id="history-empty" class="empty hidden">Nothing done yet.</p>
+  </section>
+</main>
+
+<datalist id="folder-list"></datalist>
+
+<dialog id="dlg">
+  <form method="dialog" id="dlg-form">
+    <h3 id="dlg-title"></h3>
+    <div id="dlg-body"></div>
+    <div class="dlg-actions"><button value="cancel" class="btn ghost" id="dlg-cancel" formnovalidate>Cancel</button><button value="ok" class="btn primary" id="dlg-ok">Confirm</button></div>
+  </form>
+</dialog>
+<div id="toast" class="toast hidden" role="status"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

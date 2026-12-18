@@ -1,0 +1,183 @@
+"""A small client for the Gmail REST API (v1): only what the cleaner needs.
+
+Talks plain HTTPS through an authorised `requests` session, so the same code runs against Google and
+against the fake Gmail server used by the tests and by demo mode (GMAIL_API_URL). Retries rate-limit
+and server errors with backoff, and keeps under Gmail's per-user quota (250 units/s; metadata reads
+cost 5 units each).
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+
+import requests
+
+API = "https://gmail.googleapis.com/gmail/v1/users/me"
+METADATA_HEADERS = ["From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "List-Unsubscribe-Post"]
+# system labels the cleaner changes: archive = -INBOX, read = -UNREAD
+INBOX, UNREAD, TRASH, STARRED, IMPORTANT, SENT = "INBOX", "UNREAD", "TRASH", "STARRED", "IMPORTANT", "SENT"
+
+
+class GmailError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(f"Gmail API error {status}: {message}")
+        self.status = status
+
+
+class HistoryExpired(Exception):
+    """The stored historyId is too old for an incremental sync: do a full one."""
+
+
+class RateGate:
+    """At most `per_second` calls per second, across threads."""
+
+    def __init__(self, per_second: float):
+        self.interval = 1.0 / per_second
+        self.lock = threading.Lock()
+        self.next = 0.0
+
+    def wait(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            delay = self.next - now
+            self.next = max(now, self.next) + self.interval
+        if delay > 0:
+            time.sleep(delay)
+
+
+class Gmail:
+    def __init__(self, session: requests.Session, base_url: str = API, workers: int = 8, per_second: float = 40):
+        self.s = session
+        self.base = base_url.rstrip("/")
+        self.workers = workers
+        self.gate = RateGate(per_second)
+
+    # ---- plumbing ----
+    def _call(self, method: str, path: str, *, params=None, json=None, retries: int = 6):
+        for attempt in range(retries):
+            self.gate.wait()
+            try:
+                r = self.s.request(method, self.base + path, params=params, json=json, timeout=60)
+            except requests.RequestException as e:
+                if attempt == retries - 1:
+                    raise GmailError(0, f"network error: {e}") from e
+                time.sleep(min(2**attempt, 30))
+                continue
+            rate_limited_403 = r.status_code == 403 and ("rateLimitExceeded" in r.text or "userRateLimitExceeded" in r.text)
+            if r.status_code in (429, 500, 502, 503, 504) or rate_limited_403:
+                if attempt == retries - 1:
+                    raise GmailError(r.status_code, r.text[:300])
+                time.sleep(min(2**attempt, 30))
+                continue
+            if r.status_code == 404 and path.startswith("/history"):
+                raise HistoryExpired()
+            if r.status_code >= 400:
+                try:
+                    msg = r.json().get("error", {}).get("message", r.text)
+                except ValueError:
+                    msg = r.text
+                raise GmailError(r.status_code, msg[:300])
+            return r.json() if r.content else {}
+        raise GmailError(0, "unreachable")
+
+    # ---- reading ----
+    def profile(self) -> dict:
+        return self._call("GET", "/profile")
+
+    def list_ids(self, query: str = "", label: str | None = None, limit: int | None = None) -> Iterator[str]:
+        params = {"maxResults": 500, "q": query}
+        if label:
+            params["labelIds"] = label
+        n, token = 0, None
+        while True:
+            page = self._call("GET", "/messages", params={**params, **({"pageToken": token} if token else {})})
+            for m in page.get("messages", []):
+                yield m["id"]
+                n += 1
+                if limit and n >= limit:
+                    return
+            token = page.get("nextPageToken")
+            if not token:
+                return
+
+    def get_metadata(self, mid: str) -> dict | None:
+        try:
+            return self._call("GET", f"/messages/{mid}", params={"format": "metadata", "metadataHeaders": METADATA_HEADERS})
+        except GmailError as e:
+            if e.status == 404:  # deleted meanwhile
+                return None
+            raise
+
+    def get_many(self, ids: Iterable[str], on_each: Callable[[dict], None], progress: Callable[[int], None] | None = None):
+        """Fetch metadata for many messages in parallel (within the quota)."""
+        done = 0
+        with ThreadPoolExecutor(self.workers) as pool:
+            for msg in pool.map(self.get_metadata, ids):
+                if msg:
+                    on_each(msg)
+                done += 1
+                if progress and done % 50 == 0:
+                    progress(done)
+        if progress:
+            progress(done)
+
+    def history(self, start: str) -> tuple[list[dict], str]:
+        """Changes since history id `start`: (records, newest history id)."""
+        out, token, newest = [], None, start
+        while True:
+            params = {"startHistoryId": start, "maxResults": 500}
+            if token:
+                params["pageToken"] = token
+            page = self._call("GET", "/history", params=params)
+            out += page.get("history", [])
+            newest = page.get("historyId", newest)
+            token = page.get("nextPageToken")
+            if not token:
+                return out, newest
+
+    def labels(self) -> list[dict]:
+        return self._call("GET", "/labels").get("labels", [])
+
+    # ---- changing ----
+    def batch_modify(self, ids: list[str], add: list[str] = (), remove: list[str] = ()) -> None:
+        for i in range(0, len(ids), 1000):  # the API takes up to 1000 ids per call
+            self._call(
+                "POST",
+                "/messages/batchModify",
+                json={"ids": ids[i : i + 1000], "addLabelIds": list(add), "removeLabelIds": list(remove)},
+            )
+
+    def trash(self, ids: list[str], untrash: bool = False) -> None:
+        verb = "untrash" if untrash else "trash"
+        with ThreadPoolExecutor(self.workers) as pool:
+            list(pool.map(lambda i: self._call("POST", f"/messages/{i}/{verb}"), ids))
+
+    def ensure_label(self, name: str) -> str:
+        for lab in self.labels():
+            if lab["name"].lower() == name.lower():
+                return lab["id"]
+        return self._call("POST", "/labels", json={"name": name, "labelListVisibility": "labelShow"})["id"]
+
+    def rename_label(self, lid: str, name: str) -> dict:
+        return self._call("PATCH", f"/labels/{lid}", json={"name": name})
+
+    def delete_label(self, lid: str) -> None:
+        """Removes the label from every message; the messages themselves stay."""
+        self._call("DELETE", f"/labels/{lid}")
+
+    def create_filter(self, sender: str | None = None, add: list[str] = (), remove: list[str] = (), query: str | None = None) -> dict:
+        criteria = {"from": sender} if sender else {"query": query}
+        return self._call(
+            "POST",
+            "/settings/filters",
+            json={"criteria": criteria, "action": {"addLabelIds": list(add), "removeLabelIds": list(remove)}},
+        )
+
+    def filters(self) -> list[dict]:
+        return self._call("GET", "/settings/filters").get("filter", [])
+
+    def delete_filter(self, fid: str) -> None:
+        self._call("DELETE", f"/settings/filters/{fid}")

@@ -1,0 +1,662 @@
+"""gmail-cleaner: clean up and organise Gmail from the command line.
+
+gmail-cleaner auth                      sign in (once; see docs/SETUP-GOOGLE.md)
+gmail-cleaner sync                      fetch message metadata (first run: everything; later: changes)
+gmail-cleaner senders --subscriptions   who sends you the most, with suggestions
+gmail-cleaner archive news@shop.com     preview, confirm, apply (undo with `gmail-cleaner undo ID`)
+gmail-cleaner move --domain shop.com --folder Shopping --from all
+gmail-cleaner organize                  a suggested folder structure (`--apply` to use it)
+gmail-cleaner serve                     the web app on http://127.0.0.1:8770
+gmail-cleaner --demo senders            try any command on a synthetic mailbox, no Google account needed
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+from . import __version__, actions, analyze, auth, core, organize, sync
+from .gmail import GmailError
+
+DEMO_DIR = os.path.expanduser(os.environ.get("GMAIL_CLEANER_DEMO_DIR", "~/.cache/gmail-cleaner/demo"))
+_DEMO: dict = {}  # the demo account for this process: {"account": Account, "server": ...}
+
+
+class CLIError(Exception):
+    pass
+
+
+# ---------- output ----------
+
+
+def _colour() -> bool:
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def style(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _colour() else text
+
+
+def bold(t: str) -> str:
+    return style(t, "1")
+
+
+def dim(t: str) -> str:
+    return style(t, "2")
+
+
+def human_size(n: int | None) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def day(ts: int | float | None) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else "-"
+
+
+def table(rows: list[list], headers: list[str], right: set[int] = frozenset()) -> None:
+    """Print an aligned table. `right` holds indexes of right-aligned columns."""
+    cells = [[str(c) for c in r] for r in rows]
+    widths = [max([len(h)] + [len(r[i]) for r in cells]) for i, h in enumerate(headers)]
+
+    def line(vals):
+        return "  ".join(v.rjust(widths[i]) if i in right else v.ljust(widths[i]) for i, v in enumerate(vals)).rstrip()
+
+    print(bold(line(headers)))
+    for r in cells:
+        print(line(r))
+
+
+def emit_json(obj) -> None:
+    print(json.dumps(obj, indent=2, default=str))
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def progress(msg: str) -> None:
+    print(dim(f"  {msg}"), file=sys.stderr, flush=True)
+
+
+def confirm(question: str, yes: bool) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        raise CLIError("not confirmed: run it again with --yes to apply (or --dry-run to only preview)")
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+# ---------- the account ----------
+
+
+def demo_account():
+    """One synthetic mailbox per process (behind the fake Gmail server), synced on first use."""
+    if "account" not in _DEMO:
+        os.makedirs(DEMO_DIR, exist_ok=True)
+        for suffix in ("", "-wal", "-shm"):  # a fresh mailbox each run: start the cache from scratch too
+            try:
+                os.remove(os.path.join(DEMO_DIR, "demo.sqlite3" + suffix))
+            except FileNotFoundError:
+                pass
+        acct, srv = core.demo_account(DEMO_DIR)
+        sync.sync(acct.gmail, acct.store)
+        _DEMO.update(account=acct, server=srv)
+    return _DEMO["account"]
+
+
+def account(args):
+    if args.demo:
+        return demo_account()
+    return core.open_account(interactive=args.command == "auth")
+
+
+# ---------- commands: account and sync ----------
+
+
+def cmd_auth(args):
+    auth.credentials(interactive=True, open_browser=not args.no_browser)
+    acct = core.open_account(interactive=False)
+    say(f"Signed in as {bold(acct.me)}. Next: gmail-cleaner sync")
+
+
+def cmd_logout(args):
+    say("Signed out." if auth.sign_out() else "Not signed in.")
+
+
+def cmd_sync(args):
+    acct = account(args)
+    r = sync.sync(acct.gmail, acct.store, full=args.full, query=args.query or "", limit=args.limit, progress=progress)
+    say("Synced: " + ", ".join(f"{k} {v}" for k, v in r.items()) + f". {acct.store.count()} messages in the cache.")
+
+
+def cmd_overview(args):
+    acct = account(args)
+    o = analyze.overview(acct.store, acct.me)
+    if args.json:
+        return emit_json(o)
+    say(f"{bold(acct.me)}" + (dim("  (demo mailbox)") if acct.demo else ""))
+    table(
+        [
+            ["messages", o["n"]],
+            ["total size", human_size(o["size"])],
+            ["unread", o["unread"]],
+            ["in the inbox", o["inbox"]],
+            ["senders", o["senders"]],
+            ["from mailing lists", o["subscriptions"]],
+        ],
+        ["", ""],
+        right={1},
+    )
+
+
+# ---------- commands: looking ----------
+
+
+def cmd_senders(args):
+    acct = account(args)
+    rows = analyze.senders(
+        acct.store,
+        acct.me,
+        search=args.search or "",
+        min_count=args.min,
+        subscriptions_only=args.subscriptions,
+        older_than_days=args.older_than or 0,
+        sort=args.sort,
+        limit=args.limit,
+    )
+    if args.json:
+        return emit_json(rows)
+    if not rows:
+        return say("No senders match.")
+    table(
+        [
+            [
+                r["from_addr"][:40],
+                r["n"],
+                r["unread"],
+                r["inbox"],
+                human_size(r["size"]),
+                day(r["newest"]),
+                "yes" if r["has_unsubscribe"] else "",
+                (r.get("ai") or {}).get("suggestion") or r["suggestion"],
+                r["category"],
+            ]
+            for r in rows
+        ],
+        ["SENDER", "EMAILS", "UNREAD", "INBOX", "SIZE", "LATEST", "UNSUB", "SUGGEST", "CATEGORY"],
+        right={1, 2, 3, 4},
+    )
+
+
+def cmd_show(args):
+    acct = account(args)
+    sender = args.sender.lower()
+    rows = [r for r in analyze.senders(acct.store, acct.me, search=sender, limit=2000) if r["from_addr"] == sender]
+    if not rows:
+        raise CLIError(f"no mail from {sender} in the cache (try `gmail-cleaner sync`)")
+    r = rows[0]
+    if args.json:
+        return emit_json({**r, "messages": acct.store.messages_of(sender, limit=args.limit)})
+    say(bold(f"{r.get('name') or ''} <{sender}>".strip()))
+    say(f"  {r['n']} emails, {human_size(r['size'])}, {r['unread']} unread, {r['inbox']} in the inbox; {day(r['oldest'])} to {day(r['newest'])}")
+    flags = [f for f, on in (("you write to them", r["you_wrote_to"]), ("protected", r["protected"])) if on]
+    if r["has_unsubscribe"]:
+        flags.append("one-click unsubscribe" if r["one_click"] else "has an unsubscribe link")
+    if flags:
+        say("  " + ", ".join(flags))
+    say(f"  suggestion: {bold(r['suggestion'])}" + (f" ({r['why']})" if r["why"] else ""))
+    if r.get("ai"):
+        say(f"  AI ({r['ai']['model']}): {r['ai']['suggestion']}: {r['ai']['summary']}")
+    say("")
+    table(
+        [[day(m["date"]), human_size(m["size"]), (m["subject"] or "(no subject)")[:70]] for m in acct.store.messages_of(sender, args.limit)],
+        ["DATE", "SIZE", "SUBJECT"],
+        right={1},
+    )
+
+
+def cmd_largest(args):
+    acct = account(args)
+    rows = analyze.largest(acct.store, acct.me, args.limit)
+    if args.json:
+        return emit_json(rows)
+    table(
+        [[human_size(m["size"]), day(m["date"]), m["from_addr"][:35], (m["subject"] or "")[:55]] for m in rows],
+        ["SIZE", "DATE", "FROM", "SUBJECT"],
+        right={0},
+    )
+
+
+# ---------- commands: cleaning ----------
+
+
+def build_plan(acct, args) -> actions.Plan:
+    source = organize.resolve_folder(acct.gmail, args.source) if args.kind == "move" else "INBOX"
+    common = dict(include_important=args.include_important, force=args.force, label=args.folder, source=source)
+    if args.query:
+        q = args.query + (f" older_than:{args.older_than}d" if args.older_than else "")
+        return actions.plan_query(acct.gmail, acct.store, args.kind, q, **common)
+    senders = list(args.senders)
+    if args.domain:
+        senders += actions.senders_in_domain(acct.store, args.domain)
+        if not senders:
+            raise CLIError(f"no mail from the domain {args.domain} in the cache")
+    if not senders:
+        raise CLIError("say which mail: one or more senders, --domain D, or --query 'gmail search'")
+    return actions.plan(acct.store, args.kind, senders, older_than_days=args.older_than or 0, **common)
+
+
+def show_plan(p: actions.Plan) -> None:
+    say(bold("Plan: ") + p.describe())
+    for sender, why in p.refused.items():
+        say(dim(f"  refused {sender}: {why}"))
+
+
+def cmd_action(args):
+    if args.kind in ("label", "move") and not args.folder:
+        raise CLIError(f"{args.kind} needs --folder NAME")
+    acct = account(args)
+    p = build_plan(acct, args)
+    if args.json and args.dry_run:
+        return emit_json(p.as_dict())
+    show_plan(p)
+    if not p.ids:
+        return say("Nothing to do.")
+    if args.dry_run:
+        return say(dim("Dry run: nothing changed."))
+    if not confirm(f"Apply to {len(p.ids)} message(s)?", args.yes):
+        return say("Cancelled.")
+    r = actions.apply(acct.gmail, acct.store, p)
+    say(f"Done: {r['changed']} message(s). Undo with: gmail-cleaner undo {r['action_id']}")
+
+
+def cmd_unsubscribe(args):
+    acct = account(args)
+    r = actions.unsubscribe(acct.store, args.sender)
+    if r["method"] == "one-click":
+        say(r["description"] if r["ok"] else f"{r['description']}. Open {r['url']} to finish.")
+    elif r.get("url"):
+        say(f"{args.sender} has no one-click unsubscribe. Open this page to unsubscribe:\n  {r['url']}")
+    else:
+        say(f"{args.sender} unsubscribes by email. Send an email to:\n  {r['mailto'].removeprefix('mailto:')}")
+    say(dim(f"Tip: gmail-cleaner filter {args.sender}  keeps anything they still send out of the inbox."))
+
+
+def cmd_filter(args):
+    acct = account(args)
+    r = actions.make_filter(acct.gmail, acct.store, args.sender.lower(), label=args.folder, mark_read=args.mark_read)
+    say(f"Filter created: {r['description']}. Undo with: gmail-cleaner undo {r['action_id']}")
+
+
+def cmd_protect(args):
+    acct = account(args)
+    on = args.command == "protect"
+    acct.store.protect(args.sender, on)
+    say(f"{args.sender} is {'protected: cleaning actions skip it' if on else 'no longer protected'}.")
+
+
+# ---------- commands: organising ----------
+
+
+def cmd_folders(args):
+    acct = account(args)
+    rows = organize.folders(acct.gmail, acct.store)
+    if args.json:
+        return emit_json(rows)
+    if not rows:
+        return say("No folders yet. Create one with: gmail-cleaner folder create NAME")
+    table(
+        [["  " * f["depth"] + f["name"].rsplit("/", 1)[-1], f["total"], f["unread"]] for f in rows],
+        ["FOLDER", "EMAILS", "UNREAD"],
+        right={1, 2},
+    )
+
+
+def folder_id(acct, name: str) -> str:
+    lid = organize.resolve_folder(acct.gmail, name)
+    if lid in ("INBOX", "ALL"):
+        raise CLIError(f"{name!r} is not a folder you can change")
+    return lid
+
+
+def cmd_folder(args):
+    acct = account(args)
+    g, st = acct.gmail, acct.store
+    if args.folder_cmd == "create":
+        organize.create_folder(g, args.name)
+        say(f"Created {organize.valid_folder(args.name)}.")
+    elif args.folder_cmd == "rename":
+        r = organize.rename_folder(g, st, folder_id(acct, args.name), args.new_name)
+        say("Renamed: " + "; ".join(f"{a} -> {b}" for a, b in r["renamed"]))
+    elif args.folder_cmd == "merge":
+        src, dst = folder_id(acct, args.source), folder_id(acct, args.target)
+        if not confirm(f"Move every message from {args.source} into {args.target} and delete {args.source}?", args.yes):
+            return say("Cancelled.")
+        say(organize.merge_folders(g, st, src, dst)["description"] + ".")
+    elif args.folder_cmd == "delete":
+        r = organize.delete_folder(g, st, folder_id(acct, args.name), force=args.force)
+        say(f"Deleted {r['deleted']}; its {r['messages_kept']} message(s) are kept.")
+
+
+def cmd_organize(args):
+    acct = account(args)
+    structure = organize.suggest_structure(acct.store, acct.me, min_count=args.min)
+    if args.json and not args.apply:
+        return emit_json(structure)
+    if not structure:
+        return say("No suggestions: nothing obvious to file. Run `gmail-cleaner classify` for AI suggestions.")
+    for f in structure:
+        say(bold(f"{f['folder']}") + dim(f"  {len(f['senders'])} sender(s), {f['count']} emails"))
+        for s in f["senders"][: args.show]:
+            say(f"  {s['address']:<40} {s['count']:>5}  " + dim(s["reason"]))
+        if len(f["senders"]) > args.show:
+            say(dim(f"  … and {len(f['senders']) - args.show} more"))
+    if not args.apply:
+        return say(dim("\nApply it with: gmail-cleaner organize --apply   (or file senders one by one with `move`)"))
+    how = "move their mail there and add Gmail filters for new mail" if not args.no_filters else "move their mail there"
+    if not confirm(f"Create these {len(structure)} folders and {how}?", args.yes):
+        return say("Cancelled.")
+    mapping = {f["folder"]: [s["address"] for s in f["senders"]] for f in structure}
+    r = organize.apply_structure(acct.gmail, acct.store, mapping, create_filters=not args.no_filters)
+    say(f"Done: {r['folders']} folders, {r['senders']} senders, {r['messages']} messages moved, {r['rules']} rules.")
+
+
+def cmd_rules(args):
+    acct = account(args)
+    rows = acct.store.rules()
+    if args.json:
+        return emit_json(rows)
+    if not rows:
+        return say("No rules yet. Add one with: gmail-cleaner rule add --sender X --folder F")
+    table(
+        [
+            [
+                r["id"],
+                f"{r['match']}: {r['pattern']}",
+                r["folder"] or "-",
+                "skip" if r["skip_inbox"] else "keep",
+                "yes" if r["mark_read"] else "",
+                f"{r['retention_action']} after {r['retention_days']}d" if r["retention_days"] else "",
+            ]
+            for r in rows
+        ],
+        ["ID", "MATCH", "FOLDER", "INBOX", "READ", "RETENTION"],
+        right={0},
+    )
+
+
+def cmd_rule(args):
+    acct = account(args)
+    if args.rule_cmd == "delete":
+        organize.delete_rule(acct.gmail, acct.store, args.id)
+        return say(f"Rule {args.id} stopped (its Gmail filter is removed; filed mail stays where it is).")
+    match, pattern = next((m, v) for m, v in (("sender", args.sender), ("domain", args.domain), ("query", args.query)) if v)
+    if args.retention and not args.retention_action:
+        raise CLIError("--retention needs --retention-action archive|trash")
+    r = organize.add_rule(
+        acct.gmail,
+        acct.store,
+        match,
+        pattern,
+        args.folder,
+        skip_inbox=not args.keep_inbox,
+        mark_read=args.mark_read,
+        retention_days=args.retention,
+        retention_action=args.retention_action,
+        apply_now=not args.no_apply,
+        include_important=args.include_important,
+    )
+    applied = (r["applied"] or {}).get("changed", 0)
+    say(f"Rule {r['rule_id']} added: {r['description']}. {applied} existing message(s) filed now.")
+
+
+def cmd_retention(args):
+    acct = account(args)
+    res = organize.run_retention(acct.gmail, acct.store, dry_run=args.dry_run)
+    if args.json:
+        return emit_json(res)
+    if not res:
+        return say("No rules with a retention period. Add one with --retention DAYS --retention-action archive|trash.")
+    for r in res:
+        verb = "would" if args.dry_run else "did"
+        line = f"{r['folder']}: {verb} {r['action']} {r['count']} message(s) older than {r['older_than_days']} days"
+        if r.get("action_id"):
+            line += f" (undo: gmail-cleaner undo {r['action_id']})"
+        say(line)
+
+
+# ---------- commands: history ----------
+
+
+def cmd_history(args):
+    acct = account(args)
+    rows = acct.store.actions(args.limit)
+    if args.json:
+        return emit_json(rows)
+    if not rows:
+        return say("Nothing done yet.")
+    table(
+        [
+            [
+                r["id"],
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(r["at"])),
+                r["kind"],
+                r["count"],
+                "undone" if r["undone_at"] else ("yes" if r["undoable"] else ""),
+                r["detail"][:70],
+            ]
+            for r in rows
+        ],
+        ["ID", "WHEN", "ACTION", "EMAILS", "UNDO", "DETAIL"],
+        right={0, 3},
+    )
+
+
+def cmd_undo(args):
+    acct = account(args)
+    r = actions.undo(acct.gmail, acct.store, args.id)
+    say(f"Undone: action {r['undone']} ({r['messages']} message(s)).")
+
+
+# ---------- commands: AI ----------
+
+
+def cmd_classify(args):
+    from . import llm
+
+    acct = account(args)
+    rows = analyze.senders(acct.store, acct.me, min_count=args.min, limit=args.limit)
+    if args.backend == "cloud":
+        cfg = llm.config("cloud")
+        say(
+            f"Privacy: for {len(rows)} senders, their addresses, subject lines and short previews will be sent to "
+            f"{cfg['url']} ({cfg['model']}). Use --backend local to keep everything on this machine."
+        )
+        if not confirm("Send them?", args.yes):
+            return say("Cancelled.")
+    r = llm.classify(acct.store, rows, backend=args.backend, progress=progress)
+    say(f"Classified {r['classified']} sender(s) with {r['model']}" + (f"; {len(r['failed'])} failed" if r["failed"] else "") + ".")
+    say(dim("See the suggestions with: gmail-cleaner senders   (or gmail-cleaner organize)"))
+
+
+# ---------- commands: web ----------
+
+
+def cmd_serve(args):
+    from . import web
+
+    acct = account(args)
+    web.serve(acct, args.port, not args.no_browser)
+
+
+def cmd_demo(args):
+    from . import web
+
+    acct = demo_account()
+    say(f"Demo mailbox: {acct.store.count()} synthetic messages; nothing touches a real account.")
+    web.serve(acct, args.port, not args.no_browser)
+
+
+# ---------- the parser ----------
+
+
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="gmail-cleaner",
+        description=__doc__.split("\n\n")[0],
+        epilog=__doc__.split("\n\n", 1)[1],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("--version", action="version", version=f"gmail-cleaner {__version__}")
+    ap.add_argument("--demo", action="store_true", help="use a synthetic mailbox (no Google account needed)")
+    sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def cmd(name, fn, help_, **kw):
+        p = sub.add_parser(name, help=help_, **kw)
+        p.set_defaults(fn=fn)
+        return p
+
+    def listing(p):
+        p.add_argument("--json", action="store_true", help="machine-readable output")
+        return p
+
+    p = cmd("auth", cmd_auth, "sign in to Gmail (opens the browser)")
+    p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening it")
+    cmd("logout", cmd_logout, "forget (and revoke) the saved sign-in")
+    p = cmd("sync", cmd_sync, "fetch message metadata into the local cache")
+    p.add_argument("--full", action="store_true", help="re-list everything instead of fetching changes")
+    p.add_argument("--query", help="only mail matching a Gmail search (first sync), e.g. 'older_than:1y'")
+    p.add_argument("--limit", type=int, help="at most this many messages (newest first)")
+    listing(cmd("overview", cmd_overview, "totals: messages, size, unread, inbox, senders"))
+
+    p = listing(cmd("senders", cmd_senders, "senders with counts, sizes and suggestions"))
+    p.add_argument("--search", help="match address, name or subject")
+    p.add_argument("--sort", choices=["count", "size", "unread", "oldest", "name"], default="count")
+    p.add_argument("--min", type=int, default=1, help="only senders with at least this many emails")
+    p.add_argument("--subscriptions", action="store_true", help="only mailing lists (with an unsubscribe link)")
+    p.add_argument("--older-than", type=int, metavar="DAYS", help="only senders silent for this many days")
+    p.add_argument("--limit", type=int, default=50)
+    p = listing(cmd("show", cmd_show, "one sender: numbers, suggestion and recent subjects"))
+    p.add_argument("sender")
+    p.add_argument("--limit", type=int, default=15)
+    p = listing(cmd("largest", cmd_largest, "the biggest emails"))
+    p.add_argument("--limit", type=int, default=25)
+
+    for kind, help_ in actions.KINDS.items():
+        p = cmd(kind, cmd_action, help_)
+        p.set_defaults(kind=kind)
+        p.add_argument("senders", nargs="*", help="sender addresses")
+        p.add_argument("--domain", help="every sender at this domain")
+        p.add_argument("--query", help="every message a Gmail search finds, e.g. 'category:promotions older_than:1y'")
+        p.add_argument("--folder", help="the folder (label) for label / move; 'A/B' is a sub-folder")
+        if kind == "move":
+            p.add_argument("--from", dest="source", default="inbox", help="inbox (default), all (all mail), or a folder name")
+        else:
+            p.set_defaults(source="inbox")
+        p.add_argument("--older-than", type=int, metavar="DAYS", help="only mail older than this")
+        p.add_argument("--include-important", action="store_true", help="also mail Gmail marked important")
+        p.add_argument("--force", action="store_true", help="also protected senders and people you write to")
+        p.add_argument("--dry-run", action="store_true", help="preview only")
+        p.add_argument("--json", action="store_true", help="with --dry-run: the plan as JSON")
+        p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+
+    p = cmd("unsubscribe", cmd_unsubscribe, "unsubscribe from a mailing list")
+    p.add_argument("sender")
+    p = cmd("filter", cmd_filter, "a Gmail filter: future mail from SENDER skips the inbox")
+    p.add_argument("sender")
+    p.add_argument("--folder", help="also file it in this folder")
+    p.add_argument("--mark-read", action="store_true")
+    for name, help_ in (("protect", "never clean this sender's mail"), ("unprotect", "allow cleaning this sender again")):
+        cmd(name, cmd_protect, help_).add_argument("sender")
+
+    listing(cmd("folders", cmd_folders, "your folders (labels) as a tree, with counts"))
+    p = cmd("folder", cmd_folder, "create, rename, merge or delete a folder")
+    fs = p.add_subparsers(dest="folder_cmd", required=True, metavar="ACTION")
+    fs.add_parser("create", help="create a folder (and its parents)").add_argument("name")
+    q = fs.add_parser("rename", help="rename a folder and its sub-folders")
+    q.add_argument("name")
+    q.add_argument("new_name")
+    q = fs.add_parser("merge", help="move everything from SOURCE into TARGET, then delete SOURCE")
+    q.add_argument("source")
+    q.add_argument("target")
+    q.add_argument("-y", "--yes", action="store_true")
+    q = fs.add_parser("delete", help="delete a folder (its messages are kept)")
+    q.add_argument("name")
+    q.add_argument("--force", action="store_true", help="even if it holds messages")
+
+    p = listing(cmd("organize", cmd_organize, "a suggested folder structure; --apply to use it"))
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--no-filters", action="store_true", help="with --apply: move existing mail only, no Gmail filters")
+    p.add_argument("--min", type=int, default=3, help="only senders with at least this many emails")
+    p.add_argument("--show", type=int, default=8, help="senders to list per folder")
+    p.add_argument("-y", "--yes", action="store_true")
+
+    listing(cmd("rules", cmd_rules, "your rules: what gets filed where"))
+    p = cmd("rule", cmd_rule, "add or delete a rule (files existing mail, and new mail through a Gmail filter)")
+    rs = p.add_subparsers(dest="rule_cmd", required=True, metavar="ACTION")
+    q = rs.add_parser("add", help="add a rule")
+    target = q.add_mutually_exclusive_group(required=True)
+    target.add_argument("--sender")
+    target.add_argument("--domain")
+    target.add_argument("--query", help="a Gmail search")
+    q.add_argument("--folder")
+    q.add_argument("--keep-inbox", action="store_true", help="label only: leave the mail in the inbox")
+    q.add_argument("--mark-read", action="store_true")
+    q.add_argument("--retention", type=int, metavar="DAYS", help="clean the folder's mail older than this")
+    q.add_argument("--retention-action", choices=["archive", "trash"])
+    q.add_argument("--no-apply", action="store_true", help="only new mail: leave existing mail where it is")
+    q.add_argument("--include-important", action="store_true")
+    rs.add_parser("delete", help="stop a rule").add_argument("id", type=int)
+
+    p = listing(cmd("retention", cmd_retention, "run the retention rules (archive or trash old mail in folders)"))
+    p.add_argument("--dry-run", action="store_true")
+
+    p = listing(cmd("history", cmd_history, "what was done, newest first"))
+    p.add_argument("--limit", type=int, default=30)
+    cmd("undo", cmd_undo, "undo an action (see history)").add_argument("id", type=int)
+
+    p = cmd("classify", cmd_classify, "AI suggestions for each sender (local model by default)")
+    p.add_argument("--backend", choices=["local", "cloud"], default="local")
+    p.add_argument("--limit", type=int, default=100, help="the biggest senders first")
+    p.add_argument("--min", type=int, default=2)
+    p.add_argument("-y", "--yes", action="store_true")
+
+    for name, fn, help_ in (("serve", cmd_serve, "the web app (on 127.0.0.1)"), ("demo", cmd_demo, "the web app on a synthetic mailbox")):
+        p = cmd(name, fn, help_)
+        p.add_argument("--port", type=int, default=8770)
+        p.add_argument("--no-browser", action="store_true")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    from . import llm
+
+    args = parser().parse_args(argv)
+    try:
+        args.fn(args)
+        return 0
+    except auth.AuthError as e:
+        print(f"gmail-cleaner: {e}\nSee docs/SETUP-GOOGLE.md to connect your Gmail account.", file=sys.stderr)
+    except (CLIError, actions.ActionError, organize.OrganizeError, llm.LLMError) as e:
+        print(f"gmail-cleaner: {e}", file=sys.stderr)
+    except GmailError as e:
+        print(f"gmail-cleaner: {e}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        return 130
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

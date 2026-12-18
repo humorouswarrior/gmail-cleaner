@@ -1,0 +1,337 @@
+"""Cleaning actions: plan (what would happen), apply, log, undo.
+
+Guardrails, enforced here so the CLI and the web app behave the same:
+  * starred messages are never touched;
+  * messages Gmail marked important are left alone unless `include_important`;
+  * senders you've written to, and senders you protected, are refused unless `force`;
+  * nothing is deleted permanently: "trash" moves to Gmail's Trash (recoverable for 30 days);
+  * every change is logged with what's needed to undo it.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import socket
+import time
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+
+import requests
+
+from .gmail import IMPORTANT, INBOX, STARRED, UNREAD, Gmail
+from .store import Store
+
+KINDS = {
+    "archive": "remove from the inbox (kept in All Mail)",
+    "read": "mark as read",
+    "trash": "move to Trash (recoverable for 30 days)",
+    "label": "add a label",
+    "move": "move to a folder (from the inbox, another folder, or all mail)",
+}
+DAY = 86400
+
+
+class ActionError(Exception):
+    pass
+
+
+@dataclass
+class Plan:
+    kind: str
+    senders: list[str]
+    ids: list[str]
+    skipped: dict = field(default_factory=dict)
+    refused: dict = field(default_factory=dict)  # sender -> reason
+    label: str | None = None
+    source: str = "INBOX"  # for a move: INBOX, a folder's label id, or ALL (all mail)
+
+    def describe(self) -> str:
+        what = KINDS[self.kind] + (f' "{self.label}"' if self.label else "")
+        if self.kind == "move":
+            what = f'move to "{self.label}" from ' + {"INBOX": "the inbox", ALL_MAIL: "all mail (out of every other folder)"}.get(
+                self.source, f"folder {self.source}"
+            )
+        s = f"{len(self.ids)} message(s) from {len(self.senders) - len(self.refused)} sender(s): {what}"
+        notes = [f"{n} {why} skipped" for why, n in self.skipped.items() if n]
+        notes += [f"{a}: {why}" for a, why in self.refused.items()]
+        return s + ("; " + "; ".join(notes) if notes else "")
+
+    def as_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "senders": self.senders,
+            "count": len(self.ids),
+            "skipped": self.skipped,
+            "refused": self.refused,
+            "label": self.label,
+            "source": self.source,
+            "description": self.describe(),
+        }
+
+
+ALL_MAIL = "ALL"  # a move's source meaning "wherever the mail is now"
+
+
+def _source_where(kind: str, source: str) -> str:
+    """SQL condition picking the messages a move takes from its source (the inbox, a folder, or all mail)."""
+    if kind != "move" or source == ALL_MAIL:
+        return ""
+    return f" AND labels LIKE '% {source} %'"
+
+
+def plan(
+    store: Store,
+    kind: str,
+    senders: list[str],
+    *,
+    older_than_days: int = 0,
+    inbox_only: bool = False,
+    include_important: bool = False,
+    force: bool = False,
+    label: str | None = None,
+    source: str = INBOX,
+) -> Plan:
+    if kind not in KINDS:
+        raise ActionError(f"unknown action {kind!r} (choose from {', '.join(KINDS)})")
+    if kind in ("label", "move") and not (label or "").strip():
+        raise ActionError("give a folder (label) name")
+    wrote_to, protected = store.sent_to(), store.protected()
+    p = Plan(kind, [s.lower() for s in senders], [], {"starred": 0, "important": 0}, {}, label, source)
+    for sender in p.senders:
+        if not force and sender in protected:
+            p.refused[sender] = "protected sender (use force to override)"
+            continue
+        if not force and sender in wrote_to:
+            p.refused[sender] = "you have written to this address (use force to override)"
+            continue
+        where, args = "", ()
+        if older_than_days:
+            where += " AND date < ?"
+            args += (int(time.time()) - older_than_days * DAY,)
+        if inbox_only or kind == "archive":
+            where += " AND labels LIKE '% INBOX %'"
+        where += _source_where(kind, source)
+        if kind == "read":
+            where += " AND labels LIKE '% UNREAD %'"
+        with store.db() as c:
+            rows = c.execute(f"SELECT id, labels FROM messages WHERE from_addr=? {where}", (sender, *args)).fetchall()
+        _keep_safe(p, rows, kind, include_important)
+    return p
+
+
+def _keep_safe(p: Plan, rows, kind: str, include_important: bool) -> None:
+    """Add rows' ids to the plan, except starred (never) and important (unless asked) mail. Filing into a
+    folder without leaving the inbox (label) is harmless, so it applies to everything."""
+    for r in rows:
+        labels = r["labels"]
+        if kind != "label" and f" {STARRED} " in labels:
+            p.skipped["starred"] += 1
+        elif kind != "label" and f" {IMPORTANT} " in labels and not include_important:
+            p.skipped["important"] += 1
+        else:
+            p.ids.append(r["id"])
+
+
+def senders_in_domain(store: Store, domain: str) -> list[str]:
+    domain = domain.lower().lstrip("@")
+    with store.db() as c:
+        return [r["from_addr"] for r in c.execute("SELECT DISTINCT from_addr FROM messages WHERE domain=? OR domain LIKE ?", (domain, "%." + domain))]
+
+
+def plan_query(
+    g: Gmail,
+    store: Store,
+    kind: str,
+    query: str,
+    *,
+    include_important: bool = False,
+    force: bool = False,
+    label: str | None = None,
+    limit: int = 20000,
+    source: str = INBOX,
+) -> Plan:
+    """A plan for every message a Gmail search finds (e.g. "older_than:2y category:promotions")."""
+    if kind not in KINDS:
+        raise ActionError(f"unknown action {kind!r} (choose from {', '.join(KINDS)})")
+    if kind in ("label", "move") and not (label or "").strip():
+        raise ActionError("give a folder (label) name")
+    if not query.strip():
+        raise ActionError("give a Gmail search")
+    ids = list(g.list_ids(query=query, limit=limit))
+    missing = [i for i in ids if i not in store.known_ids()]
+    if missing:
+        g.get_many(missing, store.upsert)
+    wrote_to, protected = store.sent_to(), store.protected()
+    p = Plan(
+        kind,
+        [f"search: {query}"],
+        [],
+        {"starred": 0, "important": 0, "people you write to": 0, "protected": 0, "your own sent mail": 0},
+        {},
+        label,
+        source,
+    )
+    rows = []
+    with store.db() as c:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            rows += c.execute(f"SELECT id, labels, from_addr FROM messages WHERE id IN ({','.join('?' * len(chunk))})", chunk).fetchall()
+    safe = []
+    for r in rows:
+        if kind == "read" and " UNREAD " not in r["labels"]:
+            continue
+        if kind == "archive" and " INBOX " not in r["labels"]:
+            continue
+        if kind == "move" and source != ALL_MAIL and f" {source} " not in r["labels"]:
+            continue
+        if not force and " SENT " in r["labels"]:
+            p.skipped["your own sent mail"] += 1
+        elif not force and r["from_addr"] in protected:
+            p.skipped["protected"] += 1
+        elif not force and r["from_addr"] in wrote_to:
+            p.skipped["people you write to"] += 1
+        else:
+            safe.append(r)
+    _keep_safe(p, safe, kind, include_important)
+    return p
+
+
+def apply(g: Gmail, store: Store, p: Plan) -> dict:
+    if not p.ids:
+        return {"action_id": None, "changed": 0, "description": p.describe()}
+    if p.kind == "archive":
+        g.batch_modify(p.ids, remove=[INBOX])
+        store.set_labels(p.ids, remove=[INBOX])
+        undo = {"add": [INBOX]}
+    elif p.kind == "read":
+        g.batch_modify(p.ids, remove=[UNREAD])
+        store.set_labels(p.ids, remove=[UNREAD])
+        undo = {"add": [UNREAD]}
+    elif p.kind == "label":
+        lid = g.ensure_label(p.label)
+        g.batch_modify(p.ids, add=[lid])
+        store.set_labels(p.ids, add=[lid])
+        undo = {"remove": [lid]}
+    elif p.kind == "move":
+        undo = _move(g, store, p)
+    elif p.kind == "trash":
+        g.trash(p.ids)
+        store.delete(p.ids)  # the cache mirrors mail outside Trash
+        undo = {"untrash": True}
+    aid = store.log_action(p.kind, ", ".join(p.senders), p.describe(), p.ids, undo)
+    return {"action_id": aid, "changed": len(p.ids), "description": p.describe()}
+
+
+def _is_folder(label_id: str) -> bool:
+    return label_id == INBOX or label_id.startswith("Label_") or not label_id.isupper()
+
+
+def _move(g: Gmail, store: Store, p: Plan) -> dict:
+    """Move p.ids into folder p.label from p.source (INBOX, a folder id, or ALL: out of every other folder).
+    Returns the undo record: per group of messages, the labels to restore and to take off again."""
+    target = g.ensure_label(p.label)
+    with store.db() as c:
+        current = {
+            r["id"]: r["labels"].split()
+            for i in range(0, len(p.ids), 500)
+            for r in c.execute(f"SELECT id, labels FROM messages WHERE id IN ({','.join('?' * len(p.ids[i : i + 500]))})", p.ids[i : i + 500])
+        }
+    groups: dict[tuple, list[str]] = {}
+    for mid in p.ids:
+        labels = current.get(mid, [])
+        if p.source == ALL_MAIL:  # leaves every folder (and the inbox) except the target
+            removed = sorted(lab for lab in labels if _is_folder(lab) and lab != target)
+        else:
+            removed = [p.source] if p.source in labels and p.source != target else []
+        had_target = target in labels
+        groups.setdefault((tuple(removed), had_target), []).append(mid)
+    undo_groups = []
+    for (removed, had_target), ids in groups.items():
+        g.batch_modify(ids, add=[target], remove=list(removed))
+        store.set_labels(ids, add=[target], remove=list(removed))
+        undo_groups.append({"ids": ids, "add": list(removed), "remove": [] if had_target else [target]})
+    return {"groups": undo_groups}
+
+
+def undo(g: Gmail, store: Store, aid: int) -> dict:
+    a = store.action(aid)
+    if not a:
+        raise ActionError(f"no action {aid}")
+    if a["undone_at"]:
+        raise ActionError("already undone")
+    u, ids = a["undo"], a["message_ids"]
+    if not u:
+        raise ActionError(f"a {a['kind']} can't be undone")
+    if u.get("untrash"):
+        g.trash(ids, untrash=True)
+        g.get_many(ids, store.upsert)
+    elif u.get("filter_id"):
+        g.delete_filter(u["filter_id"])
+    elif u.get("groups"):  # a move: each message gets back exactly the folders it had
+        for grp in u["groups"]:
+            g.batch_modify(grp["ids"], add=grp["add"], remove=grp["remove"])
+            store.set_labels(grp["ids"], add=grp["add"], remove=grp["remove"])
+    else:
+        g.batch_modify(ids, add=u.get("add", []), remove=u.get("remove", []))
+        store.set_labels(ids, add=u.get("add", []), remove=u.get("remove", []))
+    store.mark_undone(aid)
+    return {"undone": aid, "messages": len(ids)}
+
+
+def make_filter(g: Gmail, store: Store, sender: str, *, label: str | None = None, mark_read: bool = False) -> dict:
+    """From now on, mail from `sender` skips the inbox (optionally labelled and marked read)."""
+    remove = [INBOX] + ([UNREAD] if mark_read else [])
+    add = [g.ensure_label(label)] if label else []
+    f = g.create_filter(sender, add=add, remove=remove)
+    detail = f"future mail from {sender} skips the inbox" + (f', labelled "{label}"' if label else "")
+    aid = store.log_action("filter", sender, detail, [], {"filter_id": f.get("id")})
+    return {"action_id": aid, "filter_id": f.get("id"), "description": detail}
+
+
+def public_url(url: str) -> bool:
+    """True if every address the URL's host resolves to is on the public internet. The URL comes from an email
+    header, which anyone can write: without this, an email could make "unsubscribe" send a request to your
+    router or another machine on your network."""
+    host = urlsplit(url).hostname
+    if not host:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    return bool(infos) and all(ipaddress.ip_address(i[4][0].split("%")[0]).is_global for i in infos)
+
+
+def unsubscribe(store: Store, sender: str) -> dict:
+    """RFC 8058 one-click unsubscribe when the sender supports it; otherwise the link or address to use."""
+    with store.db() as c:
+        r = c.execute(
+            "SELECT unsub_url, unsub_mailto, one_click FROM messages WHERE from_addr=? AND (unsub_url IS NOT NULL OR "
+            "unsub_mailto IS NOT NULL) ORDER BY one_click DESC, date DESC LIMIT 1",
+            (sender.lower(),),
+        ).fetchone()
+    if not r:
+        raise ActionError(f"{sender} doesn't offer an unsubscribe link")
+    url, mailto, one_click = r["unsub_url"], r["unsub_mailto"], r["one_click"]
+    allow_http = os.environ.get("GMAIL_CLEANER_ALLOW_HTTP_UNSUBSCRIBE") == "1"  # tests and demo only
+    if url and one_click and ((url.startswith("https://") and public_url(url)) or allow_http):
+        try:
+            resp = requests.post(url, data={"List-Unsubscribe": "One-Click"}, timeout=15, allow_redirects=False)
+            ok = resp.status_code < 400
+        except requests.RequestException as e:
+            ok, resp = False, e
+        detail = f"one-click unsubscribe from {sender}: " + ("done" if ok else f"failed ({resp})")
+        store.log_action("unsubscribe", sender, detail, [], None)
+        return {"method": "one-click", "ok": ok, "description": detail, "url": None if ok else url}
+    if url and not url.startswith("https://") and not allow_http:
+        url = None  # never send someone to an unencrypted unsubscribe page
+    # no one-click: the user opens the page, or sends the email, themselves
+    store.log_action("unsubscribe", sender, f"unsubscribe link shown for {sender}", [], None)
+    return {
+        "method": "link" if url else "mailto",
+        "ok": None,
+        "url": url,
+        "mailto": mailto,
+        "description": "open the link to unsubscribe" if url else "send the unsubscribe email",
+    }

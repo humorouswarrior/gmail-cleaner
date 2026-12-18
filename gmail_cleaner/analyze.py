@@ -1,0 +1,121 @@
+"""Group the mailbox by sender and suggest what to do with each group, using rules only (the AI is optional).
+
+A suggestion is never applied by itself: it's a starting point the user confirms.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+
+from .store import Store
+
+AUTOMATED = re.compile(r"^(no-?reply|do-?not-?reply|notifications?|alerts?|news(letter)?|info|updates?|marketing|mailer|hello|team)\b")
+RECEIPT = re.compile(r"\b(receipt|invoice|order|payment|statement|booking|ticket|confirmation|bill)\b", re.I)
+DAY = 86400
+
+
+def overview(store: Store, me: str) -> dict:
+    with store.db() as c:
+        r = c.execute(
+            """SELECT COUNT(*) n, COALESCE(SUM(size),0) size,
+                      SUM(labels LIKE '% UNREAD %') unread, SUM(labels LIKE '% INBOX %') inbox,
+                      COUNT(DISTINCT from_addr) senders,
+                      SUM(unsub_url IS NOT NULL OR unsub_mailto IS NOT NULL) subscriptions
+               FROM messages WHERE from_addr != ?""",
+            (me,),
+        ).fetchone()
+    return {k: r[k] or 0 for k in r.keys()}
+
+
+def senders(
+    store: Store,
+    me: str,
+    *,
+    search: str = "",
+    min_count: int = 1,
+    subscriptions_only: bool = False,
+    older_than_days: int = 0,
+    sort: str = "count",
+    limit: int = 500,
+) -> list[dict]:
+    """One row per sender, with the numbers that matter for cleaning up."""
+    order = {
+        "count": "n DESC",
+        "size": "size DESC",
+        "unread": "unread DESC",
+        "oldest": "newest ASC",
+        "name": "from_addr ASC",
+    }.get(sort, "n DESC")
+    where, args = ["from_addr != ?"], [me]
+    if search:
+        where.append("(from_addr LIKE ? OR from_name LIKE ? OR subject LIKE ?)")
+        args += [f"%{search}%"] * 3
+    having = ["n >= ?"]
+    hargs = [min_count]
+    if subscriptions_only:
+        having.append("subscribed > 0")
+    if older_than_days:
+        having.append("newest < ?")
+        hargs.append(int(time.time()) - older_than_days * DAY)
+    sql = f"""
+        SELECT from_addr, MAX(from_name) name, MAX(domain) domain, COUNT(*) n, SUM(size) size,
+               SUM(labels LIKE '% UNREAD %') unread, SUM(labels LIKE '% INBOX %') inbox,
+               SUM(labels LIKE '% STARRED %') starred, SUM(labels LIKE '% IMPORTANT %') important,
+               SUM(labels LIKE '% CATEGORY_PROMOTIONS %') promotions, SUM(labels LIKE '% CATEGORY_SOCIAL %') social,
+               MIN(date) oldest, MAX(date) newest,
+               SUM(unsub_url IS NOT NULL OR unsub_mailto IS NOT NULL) subscribed, MAX(one_click) one_click,
+               MAX(unsub_url) unsub_url, MAX(unsub_mailto) unsub_mailto,
+               GROUP_CONCAT(subject, ' | ') subjects
+        FROM messages WHERE {" AND ".join(where)}
+        GROUP BY from_addr HAVING {" AND ".join(having)}
+        ORDER BY {order} LIMIT ?"""
+    with store.db() as c:
+        rows = [dict(r) for r in c.execute(sql, (*args, *hargs, limit))]
+    wrote_to, protected, ai = store.sent_to(), store.protected(), store.ai_labels()
+    out = []
+    for r in rows:
+        addr = r["from_addr"]
+        r["subjects"] = [s for s in (r["subjects"] or "").split(" | ") if s][:5]
+        r["read_rate"] = round(1 - (r["unread"] / r["n"]), 2) if r["n"] else 1.0
+        r["you_wrote_to"] = addr in wrote_to
+        r["protected"] = addr in protected
+        r["has_unsubscribe"] = bool(r["subscribed"])
+        r["category"], r["suggestion"], r["why"] = classify(r)
+        if addr in ai:
+            a = ai[addr]
+            r["ai"] = {"category": a["category"], "suggestion": a["suggestion"], "summary": a["summary"], "model": a["model"]}
+        out.append(r)
+    return out
+
+
+def classify(r: dict) -> tuple[str, str, str]:
+    """(category, suggestion, reason) from the sender's statistics."""
+    local = r["from_addr"].split("@")[0]
+    if r["protected"]:
+        return "protected", "keep", "you protected this sender"
+    if r["you_wrote_to"]:
+        return "personal", "keep", "you have written to this address"
+    if r["starred"]:
+        return "important", "keep", f"{r['starred']} starred message(s)"
+    receipts = sum(bool(RECEIPT.search(s)) for s in r["subjects"])
+    if receipts >= max(1, len(r["subjects"]) // 2):
+        return "receipts", "archive" if r["inbox"] else "keep", "receipts or orders: worth keeping, not in the inbox"
+    if r["has_unsubscribe"]:
+        if r["newest"] and r["newest"] < time.time() - 365 * DAY:
+            return "newsletter", "trash", "a mailing list that hasn't sent anything in over a year"
+        if r["read_rate"] < 0.25 and r["n"] >= 3:
+            return "newsletter", "unsubscribe", f"you've opened {round(r['read_rate'] * 100)}% of {r['n']} emails"
+        return "newsletter", "archive" if r["inbox"] else "keep", "a mailing list you read"
+    if AUTOMATED.match(local):
+        return "notifications", "archive" if r["inbox"] else "keep", "an automated sender"
+    return "other", "keep", ""
+
+
+def largest(store: Store, me: str, limit: int = 50) -> list[dict]:
+    with store.db() as c:
+        rows = c.execute(
+            "SELECT id, from_addr, subject, date, size, labels FROM messages WHERE from_addr != ? ORDER BY size DESC LIMIT ?",
+            (me, limit),
+        )
+        return [dict(r) | {"labels": r["labels"].split()} for r in rows]
