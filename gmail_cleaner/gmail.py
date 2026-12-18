@@ -8,6 +8,7 @@ cost 5 units each).
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -16,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 API = "https://gmail.googleapis.com/gmail/v1/users/me"
+DEFAULT_RATE = 8.0  # metadata reads per second: within the lowest per-user quota measured on a real project
 METADATA_HEADERS = ["From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "List-Unsubscribe-Post"]
 # system labels the cleaner changes: archive = -INBOX, read = -UNREAD
 INBOX, UNREAD, TRASH, STARRED, IMPORTANT, SENT = "INBOX", "UNREAD", "TRASH", "STARRED", "IMPORTANT", "SENT"
@@ -66,6 +68,12 @@ class RateGate:
         if delay > 0:
             time.sleep(delay)
 
+    def pause(self, seconds: float) -> None:
+        """Hold every worker for `seconds` (Gmail's quota is per user and per minute: when it says stop, all of
+        them must stop, not just the one that was refused)."""
+        with self.lock:
+            self.next = max(self.next, time.monotonic() + seconds)
+
     def slow_down(self) -> None:
         """Halve the rate, once per burst: parallel workers hit the same limit together, and each of their
         replies must not halve it again (found on a real account: 8 workers took 20/s to the floor at once)."""
@@ -104,7 +112,10 @@ def retry_wait(resp, attempt: int) -> float:
 
 
 class Gmail:
-    def __init__(self, session: requests.Session, base_url: str = API, workers: int = 8, per_second: float = 20):
+    def __init__(self, session: requests.Session, base_url: str = API, workers: int = 8, per_second: float | None = None):
+        # Gmail's per-user quota differs between Cloud projects (one measured at about 10 metadata reads/s sustained);
+        # GMAIL_CLEANER_RATE overrides the default
+        per_second = per_second or float(os.environ.get("GMAIL_CLEANER_RATE", DEFAULT_RATE))
         self.s = session
         self.base = base_url.rstrip("/")
         self.workers = workers
@@ -125,7 +136,7 @@ class Gmail:
                 self.gate.slow_down()
                 if attempt == retries - 1:
                     raise GmailError(r.status_code, explain(r.status_code, r.text)[:400])
-                time.sleep(retry_wait(r, attempt))
+                self.gate.pause(retry_wait(r, attempt))  # everyone waits; the retry goes through the gate
                 continue
             if r.status_code in (500, 502, 503, 504):
                 if attempt == retries - 1:
