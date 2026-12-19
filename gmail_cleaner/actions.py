@@ -1,10 +1,9 @@
 """Cleaning actions: plan (what would happen), apply, log, undo.
 
 Guardrails, enforced here so the CLI and the web app behave the same:
-  * starred messages are never touched;
-  * messages Gmail marked important are left alone unless `include_important`;
-  * senders you protected are refused unless `force` (and, if the "protect people I write to" preference is on,
-    senders you've written to as well; it's off by default);
+  * starred messages, messages Gmail marked important, protected senders, your own sent mail (and people you write
+    to, if that preference is on) are left alone unless included (`include={...}`); every category can be included.
+    `force` is the older spelling for protected + sent + people; it never includes starred mail;
   * nothing is deleted permanently: "trash" moves to Gmail's Trash (recoverable for 30 days);
   * every change is logged with what's needed to undo it.
 """
@@ -42,6 +41,32 @@ def guarded_people(store: Store) -> set[str]:
 
 class ActionError(Exception):
     pass
+
+
+# The categories a plan leaves alone, in display order, and the include value that brings each one in.
+INCLUDE_KEYS = {
+    "starred": "starred",
+    "important": "important",
+    "protected": "protected",
+    "people you write to": "people",
+    "your own sent mail": "sent",
+}
+VALID_INCLUDES = set(INCLUDE_KEYS.values())
+
+
+def includes(include=None, include_important: bool = False, force: bool = False) -> set[str]:
+    """The categories to include anyway. include_important and force are the older spellings: force means
+    protected senders, your own sent mail and people you write to; it never means starred (that needs
+    include={"starred"} explicitly)."""
+    inc = {str(x) for x in (include or ())}
+    unknown = inc - VALID_INCLUDES
+    if unknown:
+        raise ActionError(f"can't include {', '.join(sorted(unknown))} (choose from {', '.join(sorted(VALID_INCLUDES))})")
+    if include_important:
+        inc.add("important")
+    if force:
+        inc |= {"protected", "sent", "people"}
+    return inc
 
 
 @dataclass
@@ -87,6 +112,8 @@ class Plan:
             "source": self.source,
             "target": self.target,
             "description": self.describe(),
+            "includable": [k for k in INCLUDE_KEYS if self.skipped.get(k)],
+            "include_keys": dict(INCLUDE_KEYS),
         }
 
 
@@ -111,7 +138,9 @@ def plan(
     force: bool = False,
     label: str | None = None,
     source: str = INBOX,
+    include=None,
 ) -> Plan:
+    inc = includes(include, include_important, force)
     if kind not in KINDS:
         raise ActionError(f"unknown action {kind!r} (choose from {', '.join(KINDS)})")
     if kind in ("label", "move") and not (label or "").strip():
@@ -119,12 +148,15 @@ def plan(
     wrote_to, protected = guarded_people(store), store.protected()
     p = Plan(kind, [s.lower() for s in senders], [], {"starred": 0, "important": 0}, {}, label, source)
     for sender in p.senders:
-        if not force and (sender in protected or sender in wrote_to):
+        held = (sender in protected and "protected" not in inc) or (sender in wrote_to and "people" not in inc and sender not in protected)
+        if held:
             p.refused[sender] = (
                 "protected sender (use force to override)" if sender in protected else "you have written to this address (use force to override)"
             )
             reason = "protected" if sender in protected else "people you write to"
-            p.skipped_ids.setdefault(reason, []).extend(store.message_ids(sender))
+            ids = store.message_ids(sender)
+            p.skipped_ids.setdefault(reason, []).extend(ids)
+            p.skipped[reason] = p.skipped.get(reason, 0) + len(ids)
             continue
         where, args = "", ()
         if older_than_days:
@@ -137,24 +169,25 @@ def plan(
             where += " AND labels LIKE '% UNREAD %'"
         with store.db() as c:
             rows = c.execute(f"SELECT id, labels FROM messages WHERE from_addr=? {where}", (sender, *args)).fetchall()
-        _keep_safe(p, rows, kind, include_important)
+        _keep_safe(p, rows, kind, include=inc)
     return p
 
 
-def _keep_safe(p: Plan, rows, kind: str, include_important: bool) -> None:
-    """Add rows' ids to the plan, except starred (never) and important (unless asked) mail. Filing into a
+def _keep_safe(p: Plan, rows, kind: str, include_important: bool = False, include=None) -> None:
+    """Add rows' ids to the plan, except starred and important mail unless they're included. Filing into a
     folder without leaving the inbox (label) is harmless, so it applies to everything."""
+    inc = includes(include, include_important)
     for r in rows:
         labels = r["labels"]
-        if kind != "label" and f" {STARRED} " in labels:
+        if kind != "label" and f" {STARRED} " in labels and "starred" not in inc:
             p.skip("starred", r["id"])
-        elif kind != "label" and f" {IMPORTANT} " in labels and not include_important:
+        elif kind != "label" and f" {IMPORTANT} " in labels and "important" not in inc:
             p.skip("important", r["id"])
         else:
             p.ids.append(r["id"])
 
 
-def _screen(p: Plan, rows, kind: str, source: str, force: bool, include_important: bool, store: Store) -> None:
+def _screen(p: Plan, rows, kind: str, source: str, inc: set[str], store: Store) -> None:
     """The guardrails for message-level targets (a search, a filter, a selection): skip what the action wouldn't
     change anyway, then your own sent mail, protected senders and people you write to (unless forced), then
     starred and important mail."""
@@ -167,15 +200,15 @@ def _screen(p: Plan, rows, kind: str, source: str, force: bool, include_importan
             continue
         if kind == "move" and source != ALL_MAIL and f" {source} " not in r["labels"]:
             continue
-        if not force and " SENT " in r["labels"]:
+        if " SENT " in r["labels"] and "sent" not in inc:
             p.skip("your own sent mail", r["id"])
-        elif not force and r["from_addr"] in protected:
+        elif r["from_addr"] in protected and "protected" not in inc:
             p.skip("protected", r["id"])
-        elif not force and r["from_addr"] in wrote_to:
+        elif r["from_addr"] in wrote_to and "people" not in inc:
             p.skip("people you write to", r["id"])
         else:
             safe.append(r)
-    _keep_safe(p, safe, kind, include_important)
+    _keep_safe(p, safe, kind, include=inc)
 
 
 def _rows_for(store: Store, ids: list[str]) -> list:
@@ -204,8 +237,10 @@ def plan_ids(
     label: str | None = None,
     source: str = INBOX,
     target: str | None = None,
+    include=None,
 ) -> Plan:
     """A plan for chosen messages (a selection, or what a filter matched), through the same guardrails."""
+    inc = includes(include, include_important, force)
     _check(kind, label)
     ids = list(dict.fromkeys(str(i) for i in ids))
     if not ids:
@@ -213,7 +248,7 @@ def plan_ids(
     n = len(ids)
     p = Plan(kind, [], [], {}, {}, label, source, target=target or f"selected ({n:,} chosen)")
     p.senders = sorted({r["from_addr"] for r in _rows_for(store, ids)})
-    _screen(p, _rows_for(store, ids), kind, source, force, include_important, store)
+    _screen(p, _rows_for(store, ids), kind, source, inc, store)
     return p
 
 
@@ -244,8 +279,10 @@ def plan_query(
     label: str | None = None,
     limit: int = 20000,
     source: str = INBOX,
+    include=None,
 ) -> Plan:
     """A plan for every message a Gmail search finds (e.g. "older_than:2y category:promotions")."""
+    inc = includes(include, include_important, force)
     _check(kind, label)
     if not query.strip():
         raise ActionError("give a Gmail search")
@@ -263,7 +300,7 @@ def plan_query(
         source,
         target=f"matching the search '{query}'",
     )
-    _screen(p, _rows_for(store, ids), kind, source, force, include_important, store)
+    _screen(p, _rows_for(store, ids), kind, source, inc, store)
     return p
 
 
@@ -345,6 +382,9 @@ def undo(g: Gmail, store: Store, aid: int) -> dict:
     if u.get("untrash"):
         g.trash(ids, untrash=True)
         g.get_many(ids, store.upsert)
+    elif u.get("retrash"):  # undoing a restore from the Trash: back they go
+        g.trash(ids)
+        store.delete(ids)
     elif u.get("filter_id"):
         g.delete_filter(u["filter_id"])
     elif u.get("groups"):  # a move: each message gets back exactly the folders it had

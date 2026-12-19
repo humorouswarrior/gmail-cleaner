@@ -758,3 +758,374 @@ def test_csv_export_needs_the_token(app):
     assert headers["Content-Disposition"].startswith('attachment; filename="gmail-senders-')
     rows = list(csv.DictReader(io.StringIO(raw.decode())))
     assert len(rows) >= 15 and {"sender", "emails", "suggestion"} <= set(rows[0])
+
+
+# ---------- "include these too": every category a preview leaves alone ----------
+
+
+def _rows(acc, sql, *args):
+    with acc.store.db() as db:
+        return [dict(r) for r in db.execute(sql, args)]
+
+
+def _plan_ids(srv, p):
+    return set(srv.app.peek_plan(p["plan_id"]).ids)
+
+
+def test_include_starred_brings_in_the_starred_ids(app):
+    c, acc, srv = app
+    starred = {r["id"] for r in _rows(acc, "SELECT id FROM messages WHERE from_addr=? AND labels LIKE '% STARRED %'", "alex.morgan@gmail.com")}
+    assert starred
+    p = c.ok("/api/plan", {"kind": "archive", "target": {"senders": ["alex.morgan@gmail.com"]}})
+    assert p["skipped"]["starred"] == len(starred) and not starred & _plan_ids(srv, p)
+    assert "starred" in p["includable"] and p["include_keys"]["starred"] == "starred" and p["included"] == []
+    p2 = c.ok("/api/plan", {"kind": "archive", "include": ["starred"], "target": {"senders": ["alex.morgan@gmail.com"]}})
+    assert starred <= _plan_ids(srv, p2) and p2["count"] == p["count"] + len(starred)
+    assert not p2["skipped"].get("starred") and p2["included"] == ["starred"]
+    assert c.ok(f"/api/skipped?plan_id={p['plan_id']}&reason=starred")["can_include"]
+
+
+def test_every_include_key_works(app, monkeypatch):
+    c, acc, srv = app
+    # important
+    base = c.ok("/api/plan", {"kind": "archive", "target": {"senders": ["statements@securebank.com"]}})
+    assert base["skipped"]["important"] == 60 and base["include_keys"]["important"] == "important"
+    assert c.ok("/api/plan", {"kind": "archive", "include": ["important"], "target": {"senders": ["statements@securebank.com"]}})["count"] == 60
+    # your own sent mail
+    sent = acc.store.message_ids("you@example.com")[:4]
+    p = c.ok("/api/plan", {"kind": "trash", "target": {"ids": sent}})
+    assert p["skipped"]["your own sent mail"] == 4 and p["count"] == 0 and p["include_keys"]["your own sent mail"] == "sent"
+    p = c.ok("/api/plan", {"kind": "trash", "include": ["sent"], "target": {"ids": sent}})
+    assert set(sent) == _plan_ids(srv, p)
+    # protected senders
+    acc.store.protect("digest@medium-like.com")
+    try:
+        p = c.ok("/api/plan", {"kind": "archive", "target": {"senders": ["digest@medium-like.com"]}})
+        assert p["skipped"]["protected"] > 0 and p["count"] == 0
+        p = c.ok("/api/plan", {"kind": "archive", "include": ["protected"], "target": {"senders": ["digest@medium-like.com"]}})
+        assert p["count"] > 0 and not p["skipped"].get("protected")
+    finally:
+        acc.store.protect("digest@medium-like.com", False)
+    # people you write to (a preference, off by default)
+    monkeypatch.setenv("GMAIL_CLEANER_PROTECT_PEOPLE", "1")
+    p = c.ok("/api/plan", {"kind": "archive", "target": {"senders": ["alex.morgan@gmail.com"]}})
+    assert p["skipped"].get("people you write to") and p["count"] == 0
+    p = c.ok("/api/plan", {"kind": "archive", "include": ["people"], "target": {"senders": ["alex.morgan@gmail.com"]}})
+    assert p["count"] > 0 and p["skipped"]["starred"] > 0  # people in, starred still left alone
+    p = c.ok("/api/plan", {"kind": "archive", "include": ["people", "starred"], "target": {"senders": ["alex.morgan@gmail.com"]}})
+    assert p["count"] == len(acc.store.message_ids("alex.morgan@gmail.com")) and sorted(p["included"]) == ["people", "starred"]
+    # the include toggles work for filter plans too
+    p = c.ok("/api/plan", {"kind": "archive", "include": ["starred", "people"], "target": {"filter": {"from": "alex.morgan", "starred": True}}})
+    assert p["count"] > 0
+
+
+def test_invalid_include_values_are_refused(app):
+    c, _, _ = app
+    for bad in (["everything"], ["starred", "drafts"], "starred", [1]):
+        code, j, _ = c.call("/api/plan", {"kind": "archive", "include": bad, "target": {"senders": ["deals@megastore.com"]}})
+        assert code == 400, (bad, j)
+    assert c.ok("/api/plan", {"kind": "archive", "include": [], "target": {"senders": ["deals@megastore.com"]}})["count"] >= 0
+
+
+# ---------- archive & trash ----------
+
+
+def test_archive_summary(app):
+    c, acc, _ = app
+    s = c.ok("/api/archive/summary")
+    assert s["total"] > 0 and s["bytes"] > 0 and 0 <= s["only_archived"]["count"] <= s["total"]
+    assert sum(b["count"] for b in s["by_age"]) == s["total"] and s["by_age"][-1]["bucket"]
+    top = s["by_sender"][0]
+    assert top["from_addr"] and top["count"] > 0 and top["gmail_url"].startswith("https://mail.google.com/")
+    assert all(f["name"] for f in s["by_folder"])
+    # trashing a sender's archived mail touches only the archived part
+    ids = _rows(acc, "SELECT id FROM messages WHERE from_addr='promo@fashionhub.com' AND labels NOT LIKE '% INBOX %' AND labels NOT LIKE '% TRASH %'")
+    p = c.ok("/api/plan", {"kind": "trash", "target": {"archived_from": ["promo@fashionhub.com"]}})
+    assert p["count"] == len(ids) and p["count"] < len(acc.store.message_ids("promo@fashionhub.com"))
+
+
+def test_trash_summary_paging_restore_and_undo(app):
+    c, acc, _ = app
+    before = c.ok("/api/trash/summary")
+    assert before["auto_delete_days"] == 30 and before["gmail_url"].startswith("https://mail.google.com/")
+    p = c.ok("/api/plan", {"kind": "trash", "target": {"senders": ["updates@oldforum.net"]}})
+    assert p["count"] > 3
+    c.job("/api/apply", {"plan_id": p["plan_id"]})
+    after = c.ok("/api/trash/summary")
+    assert after["count"] == before["count"] + p["count"]
+    first = c.ok("/api/trash/page?limit=3")
+    assert len(first["rows"]) == 3 and first["next_page_token"]
+    assert all(r["id"] and r["gmail_url"] for r in first["rows"])
+    second = c.ok("/api/trash/page?limit=3&token=" + first["next_page_token"])
+    assert not {r["id"] for r in first["rows"]} & {r["id"] for r in second["rows"]}
+    senders = c.ok("/api/trash/senders")
+    assert senders["available"] and any(s["from_addr"] == "updates@oldforum.net" for s in senders["senders"])
+    # restore two: a job, then Undo puts them back in the Trash
+    ids = [r["id"] for r in first["rows"][:2]]
+    assert c.call("/api/trash/restore", {"ids": []})[0] == 400
+    assert c.call("/api/trash/restore", {"ids": ["../etc"]})[0] == 400
+    r = c.job("/api/trash/restore", {"ids": ids})
+    assert r["restored"] == 2 and r["action_id"]
+    assert c.ok("/api/trash/summary")["count"] == after["count"] - 2
+    assert not set(ids) & {x["id"] for x in c.ok("/api/trash/page?limit=100")["rows"]}
+    c.job("/api/undo", {"action_id": r["action_id"]})
+    assert c.ok("/api/trash/summary")["count"] == after["count"]
+    # put everything back as it was for the other tests
+    rest = [x["id"] for x in c.ok("/api/trash/page?limit=100")["rows"] if x["from_addr"] == "updates@oldforum.net"]
+    c.job("/api/trash/restore", {"ids": rest})
+
+
+def test_trash_endpoints_need_the_token(app):
+    c, _, _ = app
+    for path in ("/api/archive/summary", "/api/trash/summary", "/api/trash/page", "/api/trash/senders", "/api/folders/manage"):
+        assert c.call(path, token=False)[0] == 403, path
+    assert c.call("/api/trash/restore", {"ids": ["x"]}, token=False)[0] == 403
+
+
+def test_trash_senders_is_optional(app, monkeypatch):
+    c, _, _ = app
+    mod = web.cleanup_module()
+    monkeypatch.delattr(mod, "trash_senders")
+    assert c.ok("/api/trash/senders") == {"available": False, "senders": []}
+
+
+# ---------- the Folders page ----------
+
+
+def _folders(c):
+    return {f["name"]: f for f in c.ok("/api/folders/manage")["folders"]}
+
+
+def test_folders_page_tree_and_kpis(app):
+    c, acc, _ = app
+    c.job("/api/folders/run", {"op": "create", "name": "FP/Kids/One"})
+    r = c.ok("/api/folders/manage")
+    f = {x["name"]: x for x in r["folders"]}
+    assert {"FP", "FP/Kids", "FP/Kids/One"} <= set(f)
+    assert f["FP"]["children"] == 2 and f["FP/Kids"]["leaf"] == "Kids" and f["FP/Kids"]["depth"] == 1
+    assert f["FP"]["gmail_url"].endswith("#label/FP") and "authuser=" in f["FP"]["gmail_url"]
+    assert f["FP/Kids/One"]["gmail_url"].endswith("#label/FP%2FKids%2FOne")
+    assert r["overview"]["count"] == len(r["folders"]) and f["FP"]["id"] in r["overview"]["empty_ids"]
+    assert isinstance(r["suggestions"], list)
+    assert any("created folder FP/Kids/One" in a["detail"] for a in c.ok("/api/history")["actions"])
+    assert c.call("/api/folders/run", {"op": "create", "name": "FP"})[0] == 400  # exists
+    assert c.call("/api/folders/run", {"op": "explode"})[0] == 400
+    # sizes and newest dates come from the cache
+    p = c.ok("/api/plan", {"kind": "label", "label": "FP/Kids", "target": {"senders": ["files@bigshare.net"]}})
+    c.job("/api/apply", {"plan_id": p["plan_id"]})
+    k = _folders(c)["FP/Kids"]
+    assert k["total"] == 1 and k["size"] > 0 and k["newest"]
+
+
+def test_folders_page_rename_with_children_and_move(app):
+    c, _, _ = app
+    c.job("/api/folders/run", {"op": "create", "name": "Ren/A/B"})
+    c.job("/api/folders/run", {"op": "create", "name": "Dest"})
+    f = _folders(c)
+    r = c.job("/api/folders/run", {"op": "rename", "id": f["Ren"]["id"], "name": "Renamed"})
+    assert len(r["renamed"]) == 3
+    f = _folders(c)
+    assert {"Renamed", "Renamed/A", "Renamed/A/B"} <= set(f) and "Ren" not in f
+    assert c.call("/api/folders/run", {"op": "rename", "id": f["Renamed/A"]["id"], "name": "Dest"})[0] == 400  # taken
+    # re-parent: Move into… is a rename to Parent/Name; children follow
+    c.job("/api/folders/run", {"op": "move", "id": f["Renamed/A"]["id"], "parent": f["Dest"]["id"]})
+    f = _folders(c)
+    assert {"Dest/A", "Dest/A/B"} <= set(f) and "Renamed/A" not in f
+    assert c.call("/api/folders/run", {"op": "move", "id": f["Dest"]["id"], "parent": f["Dest/A/B"]["id"]})[0] == 400  # into itself
+    c.job("/api/folders/run", {"op": "move", "id": f["Dest/A/B"]["id"], "parent": ""})  # to the top level
+    assert "B" in _folders(c)
+    assert c.call("/api/folders/run", {"op": "rename", "id": "Label_nope", "name": "X"})[0] == 404
+
+
+def test_folders_page_merge_and_delete(app):
+    c, acc, _ = app
+    for n in ("Mg/Into", "Mg/One", "Mg/Two", "Mg/Three"):
+        c.job("/api/folders/run", {"op": "create", "name": n})
+    f = _folders(c)
+    p = c.ok("/api/plan", {"kind": "label", "label": "Mg/One", "target": {"senders": ["hello@designletter.co"]}})
+    c.job("/api/apply", {"plan_id": p["plan_id"]})
+    n = _folders(c)["Mg/One"]["total"]
+    assert n > 0
+    r = c.job("/api/folders/run", {"op": "merge", "id": f["Mg/One"]["id"], "into": f["Mg/Into"]["id"]})
+    assert r["moved"] == n
+    assert _folders(c)["Mg/Into"]["total"] == n and "Mg/One" not in _folders(c)
+    c.job("/api/folders/run", {"op": "merge_many", "ids": [f["Mg/Two"]["id"], f["Mg/Three"]["id"]], "into": f["Mg/Into"]["id"]})
+    assert not {"Mg/Two", "Mg/Three"} & set(_folders(c))
+    assert c.call("/api/folders/run", {"op": "merge", "id": f["Mg/Into"]["id"], "into": f["Mg/Into"]["id"]})[0] == 400
+    # delete: a non-empty folder needs force; the mail is kept
+    code, j, _ = c.call("/api/folders/run", {"op": "delete", "id": f["Mg/Into"]["id"]})
+    assert code == 400 and "Confirm" in j["error"]
+    before = len(acc.store.message_ids("hello@designletter.co"))
+    r = c.job("/api/folders/run", {"op": "delete", "id": f["Mg/Into"]["id"], "force": True})
+    assert r["messages_kept"] == n and len(acc.store.message_ids("hello@designletter.co")) == before
+    assert "Mg/Into" not in _folders(c)
+    assert any("deleted folder Mg/Into" in a["detail"] for a in c.ok("/api/history")["actions"])
+
+
+def test_folders_page_delete_empty_folders(app):
+    c, _, _ = app
+    for n in ("Empty1", "Empty2/Sub"):
+        c.job("/api/folders/run", {"op": "create", "name": n})
+    p = c.ok("/api/plan", {"kind": "label", "label": "NotEmpty", "target": {"senders": ["files@bigshare.net"]}})
+    c.job("/api/apply", {"plan_id": p["plan_id"]})
+    o = c.ok("/api/folders/manage")["overview"]
+    f = _folders(c)
+    assert {f["Empty1"]["id"], f["Empty2"]["id"], f["Empty2/Sub"]["id"]} <= set(o["empty_ids"]) and f["NotEmpty"]["id"] not in o["empty_ids"]
+    assert o["empty"] == len(o["empty_ids"])
+    # the selection includes a folder with mail: refused unless confirmed
+    assert c.call("/api/folders/run", {"op": "delete_many", "ids": [f["Empty1"]["id"], f["NotEmpty"]["id"]]})[0] == 400
+    r = c.job("/api/folders/run", {"op": "delete_many", "ids": o["empty_ids"]})
+    assert len(r["deleted"]) == len(o["empty_ids"]) and r["messages_kept"] == 0
+    after = c.ok("/api/folders/manage")["overview"]
+    assert after["empty"] == 0 and "NotEmpty" in _folders(c)
+    c.job("/api/folders/run", {"op": "delete", "id": f["NotEmpty"]["id"], "force": True})
+
+
+def _start_browser():
+    prof = tempfile.mkdtemp(prefix="gc-browser-")
+    extra = ["--no-sandbox"] if os.environ.get("CI") else []
+    proc = subprocess.Popen(
+        [BROWSER, "--headless=new", "--disable-gpu", "--no-first-run", *extra, f"--user-data-dir={prof}", "--remote-debugging-port=0", "about:blank"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    pf = os.path.join(prof, "DevToolsActivePort")
+    end = time.time() + (90 if os.environ.get("CI") else 30)
+    while not (os.path.exists(pf) and open(pf).read().strip()):
+        if proc.poll() is not None:
+            raise AssertionError("browser exited: " + proc.stderr.read().decode(errors="replace")[-500:])
+        assert time.time() < end, "browser didn't start"
+        time.sleep(0.1)
+    port = open(pf).read().split()[0]
+    time.sleep(0.5)
+    targets = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json"))
+    b = CDP(next(t for t in targets if t["type"] == "page")["webSocketDebuggerUrl"])
+    for d in ("Page", "Runtime"):
+        b.send(f"{d}.enable")
+    return proc, prof, b
+
+
+def _shots(b, name, widths=(1400, 390), full=True):
+    """With SHOTS=dir: light and dark screenshots of the current view at each width (full page)."""
+    if not os.environ.get("SHOTS"):
+        return
+    os.makedirs(os.environ["SHOTS"], exist_ok=True)
+    b.js("document.querySelectorAll('#toasts, #jobtray').forEach(e => e.style.visibility = 'hidden'); 'ok'")
+    for w in widths:
+        b.send("Emulation.setDeviceMetricsOverride", width=w, height=1300 if w > 600 else 844, deviceScaleFactor=1 if w > 600 else 2, mobile=w <= 600)
+        for theme in ("light", "dark"):
+            b.js(f"document.documentElement.dataset.theme = '{theme}'")
+            time.sleep(0.5)
+            shot = b.send("Page.captureScreenshot", format="png", captureBeyondViewport=full and w <= 600)
+            with open(os.path.join(os.environ["SHOTS"], f"{name}-{theme}-{w}.png"), "wb") as f:
+                f.write(base64.b64decode(shot["data"]))
+    b.send("Emulation.setDeviceMetricsOverride", width=1400, height=900, deviceScaleFactor=1, mobile=False)
+    b.js("document.querySelectorAll('#toasts, #jobtray').forEach(e => e.style.visibility = ''); 'ok'")
+
+
+@pytest.mark.skipif(not BROWSER, reason="no Chromium-family browser found")
+def test_archive_trash_folders_and_includes_in_a_browser(app, monkeypatch):
+    c, acc, _ = app
+    # so the preview shows every category: Priya counts as someone you write to (Alex's starred mail stays "starred")
+    monkeypatch.setattr(web.actions, "guarded_people", lambda store: {"priya.sharma@example.org"})
+    acc.store.protect("digest@medium-like.com")
+    trashed = c.ok("/api/plan", {"kind": "trash", "target": {"senders": ["updates@oldforum.net"]}})
+    c.job("/api/apply", {"plan_id": trashed["plan_id"]})
+    proc, prof, b = _start_browser()
+    try:
+        b.send("Emulation.setDeviceMetricsOverride", width=1400, height=900, deviceScaleFactor=1, mobile=False)
+        b.send("Page.navigate", url=c.url + "/")
+        b.wait("document.querySelectorAll('#wins .win').length > 2")
+        # Archive & Trash: the Archive tab
+        b.js("document.querySelector('.tabs button[data-tab=cleanup]').click()")
+        b.wait("document.querySelectorAll('#ar-cards .card').length === 4 && document.querySelectorAll('#ar-table tbody tr').length > 3", 20)
+        assert b.js("document.querySelectorAll('#ar-age .sbar').length") == 5
+        assert b.js("document.querySelectorAll('#ar-shortcuts .ct-shortcut').length") >= 3
+        assert b.js("document.querySelector('#ar-table a.gmail-link').getAttribute('rel')") == "noopener noreferrer"
+        b.js("document.querySelectorAll('#ar-table tbody input[type=checkbox]')[0].click()")
+        assert not b.js("document.querySelector('#ar-trash').disabled")
+        b.js("document.querySelector('#ar-trash').click()")
+        b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg .plan-count') !== null", 10)
+        b.js("document.querySelector('#dlg-cancel').click()")
+        b.wait("!document.querySelector('#dlg').open", 5)
+        b.js("document.querySelectorAll('#ar-table tbody input[type=checkbox]')[0].click()")
+        _shots(b, "archive")
+        # the Trash tab
+        b.js("document.querySelector('#ct-seg button[data-ct=trash]').click()")
+        b.wait("document.querySelector('#tr-head .th-n') !== null && document.querySelectorAll('#tr-table tbody tr').length > 0", 20)
+        assert "in Trash" in b.js("document.querySelector('#tr-head .th-n').textContent")
+        assert "30 days" in b.js("document.querySelector('#tr-head').textContent")
+        a = "document.querySelector('#tr-empty-gmail')"
+        assert b.js(f"{a}.getAttribute('rel')") == "noopener noreferrer" and b.js(f"{a}.getAttribute('target')") == "_blank"
+        b.wait("!document.querySelector('#tr-senders-panel').classList.contains('hidden')", 20)
+        _shots(b, "trash")
+        n = b.js("document.querySelectorAll('#tr-table tbody tr').length")
+        b.js("document.querySelectorAll('#tr-table tbody input[type=checkbox]')[0].click()")
+        b.js("document.querySelector('#tr-restore').click()")
+        b.wait("[...document.querySelectorAll('#toasts .toast')].some(t => t.textContent.includes('Restored 1 email'))", 20)
+        b.wait(f"document.querySelectorAll('#tr-table tbody tr').length === {n - 1}", 20)
+        # a preview that leaves every category alone; tick "Include these too" on starred
+        ids = (
+            [r["id"] for r in _rows(acc, "SELECT id FROM messages WHERE from_addr=? AND labels LIKE '% STARRED %'", "alex.morgan@gmail.com")]
+            + acc.store.message_ids("priya.sharma@example.org")[:3]
+            + acc.store.message_ids("statements@securebank.com")[:3]
+            + acc.store.message_ids("digest@medium-like.com")[:3]
+            + acc.store.message_ids("you@example.com")[:3]
+            + acc.store.message_ids("deals@megastore.com")[:5]
+        )
+        b.js("document.querySelector('.tabs button[data-tab=filter]').click()")
+        b.js(f"planApply({{kind: 'trash', target: {{ids: {json.dumps(ids)}}}}}); 'started'")
+        b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg .left-alone') !== null", 10)
+        reasons = b.js("[...document.querySelectorAll('#dlg .la-row')].map(r => r.dataset.reason)")
+        assert set(reasons) >= {"starred", "important", "protected", "people you write to", "your own sent mail"}, reasons
+        assert b.js("document.querySelectorAll('#dlg input[data-include]').length") == len(reasons)
+        before = int(b.js("document.querySelector('#dlg .plan-count').firstChild.textContent").replace(",", ""))
+        b.js("document.querySelector('#dlg-left-alone').click()")
+        b.js("document.querySelector('#dlg input[data-include=starred]').click()")
+        b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg .la-row.included') !== null", 10)
+        assert b.js("document.querySelector('#dlg input[data-include=starred]').checked") is True
+        assert "Starred emails are usually ones you wanted to keep." in b.js("document.querySelector('#dlg .la-row.included').textContent")
+        after = int(b.js("document.querySelector('#dlg .plan-count').firstChild.textContent").replace(",", ""))
+        assert after > before
+        b.js("document.querySelector('#dlg input[data-include=sent]').click()")
+        b.wait("document.querySelectorAll('#dlg .la-row.included').length === 2", 10)
+        assert "These are emails you sent." in b.js("document.querySelector('#dlg .left-alone').textContent")
+        _shots(b, "preview-includes", full=False)
+        b.js("document.querySelector('#dlg-cancel').click()")
+        b.wait("!document.querySelector('#dlg').open", 5)
+        # Folders
+        c.job("/api/folders/run", {"op": "create", "name": "Browser/Nested/Deep"})
+        b.js("document.querySelector('.tabs button[data-tab=folders]').click()")
+        b.wait("document.querySelectorAll('#fd-tree .fd-row').length > 2 && document.querySelectorAll('#fd-cards .card').length === 4", 20)
+        b.wait("document.querySelector('#fd-tree [data-folder=\"Browser/Nested/Deep\"]') !== null", 20)
+        b.js("document.querySelector('#fd-tree [data-folder=\"Browser\"] .caret').click()")
+        assert b.js("document.querySelector('#fd-tree [data-folder=\"Browser/Nested\"]')") is None
+        b.js("document.querySelector('#fd-tree [data-folder=\"Browser\"] .caret').click()")
+        b.js("document.querySelector('#fd-tree [data-folder=\"Browser\"] .more-btn').click()")
+        assert b.js("document.querySelectorAll('.fd-menu button').length") == 6
+        b.js("document.body.click()")
+        b.js("document.querySelector('#fd-tree [data-folder=\"Browser\"] button[aria-label^=Rename]').click()")
+        assert "also renames 2 sub-folders" in b.js("document.querySelector('#fd-tree .fd-edit').textContent")
+        b.js(
+            "{ const i = document.querySelector('#fd-tree .fd-edit input'); i.value = 'Browsed';"
+            " i.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter'})); } 'ok'"
+        )
+        b.wait("document.querySelector('#fd-tree [data-folder=\"Browsed/Nested/Deep\"]') !== null", 20)
+        b.js("{ const s = document.querySelector('#fd-search'); s.value = 'deep'; s.dispatchEvent(new Event('input')); } 'ok'")
+        assert b.js("document.querySelectorAll('#fd-tree .fd-row').length") == 1
+        b.js("{ const s = document.querySelector('#fd-search'); s.value = ''; s.dispatchEvent(new Event('input')); } 'ok'")
+        _shots(b, "folders")
+        assert b.errors() == []
+        for f in c.ok("/api/folders/manage")["folders"]:
+            if f["name"] == "Browsed":
+                c.job(
+                    "/api/folders/run",
+                    {"op": "delete_many", "ids": [x["id"] for x in c.ok("/api/folders/manage")["folders"] if x["name"].startswith("Browsed")]},
+                )
+    finally:
+        acc.store.protect("digest@medium-like.com", False)
+        rest = [x["id"] for x in c.ok("/api/trash/page?limit=100")["rows"] if x["from_addr"] == "updates@oldforum.net"]
+        if rest:
+            c.job("/api/trash/restore", {"ids": rest})
+        proc.terminate()
+        shutil.rmtree(prof, ignore_errors=True)

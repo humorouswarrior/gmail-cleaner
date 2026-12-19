@@ -327,11 +327,12 @@ def make_handler(mb: Mailbox):
                     return self._send(200, {"emailAddress": ME, "messagesTotal": len(mb.messages), "historyId": str(mb.history_id)})
                 if p == "/messages":
                     query = q.get("q", [""])[0]
+                    spam_trash = q.get("includeSpamTrash", ["false"])[0] == "true"
                     try:
                         ids = [
                             m
                             for m in sorted(mb.messages.values(), key=lambda m: -int(m["internalDate"]))
-                            if not {"TRASH", "SPAM"} & set(m["labelIds"]) and _match(m, query, time.time())
+                            if (spam_trash or not {"TRASH", "SPAM"} & set(m["labelIds"])) and _match(m, query, time.time())
                         ]
                     except UnsupportedQuery as e:
                         return self._send(400, {"error": {"code": 400, "message": f"Invalid search term (fake Gmail): {e}"}})
@@ -358,6 +359,22 @@ def make_handler(mb: Mailbox):
                     return self._send(200, {"history": [h for hid, h in mb.history if hid > start], "historyId": str(mb.history_id)})
                 if p == "/labels":
                     return self._send(200, {"labels": list(mb.labels.values())})
+                mo = re.fullmatch(r"/labels/(\w+)", p)
+                if mo and mo.group(1) in mb.labels:
+                    lid = mo.group(1)
+                    msgs = [m for m in mb.messages.values() if lid in m["labelIds"]]
+                    if lid not in ("TRASH", "SPAM"):  # like Gmail, other labels don't count what's in the Trash
+                        msgs = [m for m in msgs if "TRASH" not in m["labelIds"]]
+                    unread = [m for m in msgs if "UNREAD" in m["labelIds"]]
+                    return self._send(
+                        200,
+                        {
+                            **mb.labels[lid],
+                            "messagesTotal": len(msgs),
+                            "messagesUnread": len(unread),
+                            "threadsTotal": len({m["threadId"] for m in msgs}),
+                        },
+                    )
                 if p == "/settings/filters":
                     return self._send(200, {"filter": list(mb.filters.values())})
             self._send(404, {"error": {"code": 404, "message": "Not Found"}})

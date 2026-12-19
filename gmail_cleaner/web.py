@@ -15,6 +15,8 @@ job already doing it; everything else runs in parallel. Gmail's quota is shared 
 
 from __future__ import annotations
 
+import importlib
+import inspect
 import json
 import os
 import re
@@ -26,7 +28,7 @@ import uuid
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from . import __version__, actions, analyze, auth, core, filters, insights, llm, organize, sync
 from .core import Account
@@ -51,6 +53,38 @@ PLAN_TTL = 15 * 60
 WORKERS = 4  # jobs running at once (more wait their turn, shown as queued)
 FINISHED_SHOWN = 120  # seconds a finished job stays in /api/jobs
 COUNT = re.compile(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)")
+
+
+# "Include these too": every category a preview leaves alone can be included. Keys as the engine takes them,
+# and the reason names the plans report.
+INCLUDE_KEYS = ("starred", "important", "protected", "people", "sent")
+REASON_KEY = {"starred": "starred", "important": "important", "protected": "protected", "people you write to": "people", "your own sent mail": "sent"}
+
+
+def parse_include(b: dict) -> set[str]:
+    """The categories to include anyway, from {"include": [...]} (the old include_important flag still counts)."""
+    raw = b.get("include") or []
+    if not isinstance(raw, list):
+        raise ApiError(400, "include must be a list")
+    bad = [str(x) for x in raw if str(x) not in INCLUDE_KEYS]
+    if bad:
+        raise ApiError(400, f"can't include {', '.join(bad)} (choose from {', '.join(INCLUDE_KEYS)})")
+    inc = {str(x) for x in raw}
+    if b.get("include_important"):
+        inc.add("important")
+    return inc
+
+
+def _engine_takes_include() -> bool:
+    return "include" in inspect.signature(actions.plan).parameters and "include" in inspect.signature(actions.plan_ids).parameters
+
+
+def cleanup_module():
+    """The Archive & Trash engine (gmail_cleaner.cleanup), or a clear 503 if this build doesn't have it."""
+    try:
+        return importlib.import_module("gmail_cleaner.cleanup")
+    except ImportError as e:
+        raise ApiError(503, "archive and trash clean-up isn't available in this version") from e
 
 
 class ApiError(Exception):
@@ -222,6 +256,19 @@ class App:
                 self._claim(keys, "")
         return fn()
 
+    def archived_ids(self, senders: list[str]) -> list[str]:
+        """Ids of these senders' archived mail: not in the inbox, Trash or Spam."""
+        if not senders:
+            return []
+        marks = ",".join("?" * len(senders))
+        with self.store.db() as c:
+            rows = c.execute(
+                f"SELECT id FROM messages WHERE from_addr IN ({marks}) AND labels NOT LIKE '% INBOX %' "
+                "AND labels NOT LIKE '% TRASH %' AND labels NOT LIKE '% SPAM %' ORDER BY date DESC",
+                senders,
+            ).fetchall()
+        return [r["id"] for r in rows]
+
     def label_names(self) -> dict[str, str]:
         return {lab["id"]: lab["name"] for lab in self.g.labels()}
 
@@ -261,8 +308,21 @@ class App:
         kind = str(b.get("kind", ""))
         label = (b.get("label") or "").strip() or None
         source = organize.resolve_folder(self.g, b.get("source") or "inbox") if kind == "move" else "INBOX"
-        common = {"include_important": bool(b.get("include_important")), "force": bool(b.get("force")), "label": label, "source": source}
+        inc = parse_include(b)
+        force = bool(b.get("force"))
+        if _engine_takes_include():
+            common = {"include": inc, "force": force, "label": label, "source": source}
+        else:  # an older engine: important via its own flag, protected / people / sent through force; starred can't be
+            common = {
+                "include_important": "important" in inc,
+                "force": force or bool(inc & {"protected", "people", "sent"}),
+                "label": label,
+                "source": source,
+            }
         target = b.get("target") or {}
+        if target.get("archived_from"):  # these senders' mail that's out of the inbox (Archive & Trash)
+            who = [str(a).lower() for a in target["archived_from"]][:500]
+            return actions.plan_ids(self.store, kind, self.archived_ids(who), **common)
         if target.get("ids"):
             return actions.plan_ids(self.store, kind, [str(i) for i in target["ids"]], **common)
         if target.get("filter") is not None:
@@ -564,15 +624,25 @@ def api_largest(app: App, q, b):
 
 def api_plan(app: App, q, b):
     p = app.make_plan(b)
-    return {"plan_id": app.keep_plan(p), **p.as_dict(), "skipped_kinds": sorted(k for k, v in p.skipped_ids.items() if v)}
+    d = p.as_dict()
+    skipped = sorted(k for k, v in p.skipped_ids.items() if v)
+    keys = {**REASON_KEY, **(d.get("include_keys") or {})}
+    return {
+        "plan_id": app.keep_plan(p),
+        **d,
+        "skipped_kinds": skipped,
+        "include_keys": keys,
+        "includable": d.get("includable") or [r for r in skipped if r in keys],
+        "included": sorted(parse_include(b)),
+    }
 
 
 SKIP_NOTES = {
-    "starred": "Starred emails are never changed: that's what the star is for.",
-    "important": "Gmail marked these important. You can include them.",
-    "people you write to": "You've written to these senders, so their mail is kept unless you force it.",
+    "starred": "You starred these. Starred emails are usually ones you wanted to keep.",
+    "important": "Gmail marked these important.",
+    "people you write to": "You've written to these senders.",
     "protected": "You protected these senders.",
-    "your own sent mail": "Mail you sent yourself is kept.",
+    "your own sent mail": "These are emails you sent.",
 }
 
 
@@ -587,7 +657,7 @@ def api_skipped(app: App, q, b):
             lab = c.execute("SELECT labels FROM messages WHERE id=?", (r["id"],)).fetchone()
             r["labels"] = lab["labels"] if lab else ""
     _with_links(app, rows)
-    return {"reason": reason, "total": len(ids), "messages": rows, "note": SKIP_NOTES.get(reason, ""), "can_include": reason == "important"}
+    return {"reason": reason, "total": len(ids), "messages": rows, "note": SKIP_NOTES.get(reason, ""), "can_include": reason in REASON_KEY}
 
 
 def api_apply(app: App, q, b):
@@ -987,7 +1057,204 @@ def api_account_remove(app: App, q, b):
     return {"removed": email, "current": app.acc.me, "signed_out": False}
 
 
+# ---------- folders: the Folders page ----------
+
+
+def _folder_stats(app: App) -> dict[str, dict]:
+    """label id -> {size, newest} from the cache (organize.folders has the counts)."""
+    out: dict[str, dict] = {}
+    with app.store.db() as c:
+        for r in c.execute("SELECT labels, size, date FROM messages WHERE labels LIKE '% Label_%'"):
+            for lid in r["labels"].split():
+                if lid.startswith("Label_"):
+                    st = out.setdefault(lid, {"size": 0, "newest": 0})
+                    st["size"] += r["size"] or 0
+                    st["newest"] = max(st["newest"], r["date"] or 0)
+    return out
+
+
+def folder_url(me: str, name: str) -> str:
+    return f"https://mail.google.com/mail/?authuser={quote(me)}#label/{quote(name, safe='')}"
+
+
+def api_folders_manage(app: App, q, b):
+    """Everything the Folders page shows: the tree with counts, sizes and newest dates, the KPIs and merge ideas."""
+    rows = organize.folders(app.g, app.store)
+    stats = _folder_stats(app)
+    names = [f["name"] for f in rows]
+    for f in rows:
+        st = stats.get(f["id"], {})
+        f["leaf"] = f["name"].rsplit("/", 1)[-1]
+        f["size"], f["newest"] = st.get("size", 0), st.get("newest") or None
+        f["children"] = sum(1 for n in names if n.startswith(f["name"] + "/"))
+        f["gmail_url"] = folder_url(app.acc.me, f["name"])
+    empty = [f for f in rows if not f.get("total")]
+    small = [f for f in rows if 0 < (f.get("total") or 0) <= 3]
+    return {
+        "folders": rows,
+        "overview": {"count": len(rows), "empty": len(empty), "empty_ids": [f["id"] for f in empty], "small": len(small)},
+        "suggestions": _merge_suggestions(app, {f["id"]: f["name"] for f in rows}),
+    }
+
+
+FOLDER_OPS = ("create", "rename", "move", "merge", "merge_many", "delete", "delete_many")
+
+
+def api_folders_run(app: App, q, b):
+    """One folder operation as a job (a bar in the tray, a line in History):
+    {op: create, name} · {op: rename, id, name} · {op: move, id, parent (id, or "" for the top level)} ·
+    {op: merge, id, into} · {op: merge_many, ids, into} · {op: delete, id, force} · {op: delete_many, ids, force}."""
+    op = str(b.get("op", ""))
+    if op not in FOLDER_OPS:
+        raise ApiError(400, f"unknown folder operation (choose from {', '.join(FOLDER_OPS)})")
+    folders = {f["id"]: f for f in organize.folders(app.g, app.store)}
+
+    def need(lid) -> dict:
+        if str(lid) not in folders:
+            raise ApiError(404, "no such folder")
+        return folders[str(lid)]
+
+    def ids_of(key="ids") -> list[str]:
+        raw = b.get(key)
+        if not isinstance(raw, list) or not raw:
+            raise ApiError(400, "choose at least one folder")
+        out = list(dict.fromkeys(str(x) for x in raw))
+        for lid in out:
+            need(lid)
+        return out
+
+    total = None
+    if op == "create":
+        name = organize.valid_folder(str(b.get("name", "")))
+        if any(f["name"].lower() == name.lower() for f in folders.values()):
+            raise ApiError(400, f"a folder called {name!r} already exists")
+
+        def run(job):
+            lid = organize.create_folder(app.g, name)
+            app.store.log_action("create-folder", name, f"created folder {name}", [], None)
+            return {"id": lid, "description": f"Created {name}"}
+
+        label = f"Create {name}"
+    elif op in ("rename", "move"):
+        f = need(b.get("id"))
+        if op == "rename":
+            new = organize.valid_folder(str(b.get("name", "")))
+        else:
+            parent = str(b.get("parent") or "")
+            if parent:
+                pf = need(parent)
+                if pf["id"] == f["id"] or pf["name"].startswith(f["name"] + "/"):
+                    raise ApiError(400, "a folder can't go inside itself")
+                new = pf["name"] + "/" + f["name"].rsplit("/", 1)[-1]
+            else:
+                new = f["name"].rsplit("/", 1)[-1]
+        if new == f["name"]:
+            raise ApiError(400, "that's where it already is" if op == "move" else "that's its name already")
+        if any(o["name"].lower() == new.lower() and o["id"] != f["id"] for o in folders.values()):
+            raise ApiError(400, f"a folder called {new!r} already exists (merge them instead)")
+
+        def run(job):
+            r = organize.rename_folder(app.g, app.store, f["id"], new)
+            return {**r, "name": new, "description": f"{f['name']} is now {new}"}
+
+        label = f"{'Rename' if op == 'rename' else 'Move'} {f['name']}"
+    elif op in ("merge", "merge_many"):
+        into = need(b.get("into"))["id"]
+        srcs = [need(b.get("id"))["id"]] if op == "merge" else ids_of()
+        srcs = [x for x in srcs if x != into]
+        if not srcs:
+            raise ApiError(400, "a folder can't be merged into itself")
+        total = sum(folders[x].get("total") or 0 for x in srcs) or None
+
+        def run(job):
+            return _merge_into(app, into, srcs)
+
+        label = f"Merge {len(srcs)} folder{'' if len(srcs) == 1 else 's'} into {folders[into]['name']}"
+    else:  # delete, delete_many
+        lids = [need(b.get("id"))["id"]] if op == "delete" else ids_of()
+        force = bool(b.get("force"))
+        full = [folders[x]["name"] for x in lids if folders[x].get("total")]
+        if full and not force:
+            raise ApiError(
+                400,
+                f"{', '.join(full[:5])}{' and more' if len(full) > 5 else ''} still hold mail; the mail would be kept "
+                "but lose the folder. Confirm to delete anyway.",
+            )
+        lids.sort(key=lambda x: -folders[x]["name"].count("/"))  # sub-folders first
+
+        def run(job):
+            gone, kept = [], 0
+            for lid in lids:
+                r = organize.delete_folder(app.g, app.store, lid, force=force)
+                gone.append(r["deleted"])
+                kept += r.get("messages_kept", 0)
+            return {"deleted": gone, "messages_kept": kept, "description": f"Deleted {len(gone)} folder{'' if len(gone) == 1 else 's'}"}
+
+        label = f"Delete {folders[lids[0]]['name']}" if len(lids) == 1 else f"Delete {len(lids)} folders"
+    return app.start("folders", label, run, keys={"folders"}, total=total).as_dict()
+
+
+# ---------- archive & trash ----------
+
+
+def api_archive_summary(app: App, q, b):
+    s = cleanup_module().archive_summary(app.store, app.acc.me)
+    names = app.label_names()
+    for f in s.get("by_folder") or []:
+        f["name"] = names.get(f.get("label_id"), f.get("label_id"))
+    for r in s.get("by_sender") or []:
+        r.setdefault("gmail_url", insights.gmail_link(app.acc.me, f"from:{r['from_addr']} -in:inbox"))
+    return s
+
+
+def _cached(app: App, fn, *a, **kw):
+    """Call an engine function, letting it use (and fill) the local cache when it takes one."""
+    if "store" in inspect.signature(fn).parameters:
+        kw["store"] = app.store
+    return fn(*a, **kw)
+
+
+def api_trash_summary(app: App, q, b):
+    return cleanup_module().trash_summary(app.g, app.acc.me)
+
+
+def api_trash_page(app: App, q, b):
+    limit = max(1, min(_int(q, "limit", 50), 100))
+    mod = cleanup_module()
+    return _cached(app, mod.trash_page, app.g, app.acc.me, page_token=q.get("token") or None, limit=limit)
+
+
+def api_trash_senders(app: App, q, b):
+    mod = cleanup_module()
+    if not hasattr(mod, "trash_senders"):
+        return {"available": False, "senders": []}
+    return {"available": True, "senders": _cached(app, mod.trash_senders, app.g, app.acc.me)}
+
+
+def api_trash_restore(app: App, q, b):
+    ids = b.get("ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", i) for i in ids):
+        raise ApiError(400, "choose the emails to restore")
+    mod = cleanup_module()
+    n = len(ids)
+    job = app.start(
+        "restore",
+        f"Restore {n} email{'' if n == 1 else 's'} from Trash",
+        lambda j: mod.restore(app.g, app.store, ids),
+        keys={"t:" + i for i in ids},
+        total=n,
+    )
+    return job.as_dict()
+
+
 ROUTES = {
+    ("GET", "folders/manage"): api_folders_manage,
+    ("POST", "folders/run"): api_folders_run,
+    ("GET", "archive/summary"): api_archive_summary,
+    ("GET", "trash/summary"): api_trash_summary,
+    ("GET", "trash/page"): api_trash_page,
+    ("GET", "trash/senders"): api_trash_senders,
+    ("POST", "trash/restore"): api_trash_restore,
     ("GET", "status"): api_status,
     ("POST", "sync"): api_sync,
     ("GET", "job"): api_job,

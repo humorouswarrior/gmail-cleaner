@@ -428,18 +428,30 @@ function showUnsubscribeResults(res) {
 }
 
 const SKIP_NOTES = {
-  starred: "Starred emails are never changed: that's what the star is for.",
+  starred: "You starred these.",
   important: "Gmail marked these important.",
-  "people you write to": "You've written to these senders, so their mail is kept.",
+  "people you write to": "You've written to these senders.",
   protected: "You protected these senders.",
-  "your own sent mail": "Mail you sent yourself is kept.",
+  "your own sent mail": "Mail you sent from this account.",
 };
-// "N left alone — show": one line per reason; each expands to the emails themselves
+// shown once a box is ticked: the categories worth a second look
+const INCLUDE_CAUTION = { starred: "Starred emails are usually ones you wanted to keep.", sent: "These are emails you sent." };
+const REASON_KEY = { starred: "starred", important: "important", protected: "protected", "people you write to": "people", "your own sent mail": "sent" };
+const INCLUDE_LABEL = { starred: "starred", important: "important", protected: "protected", people: "people you write to", sent: "your own sent mail" };
+
+// "N left alone — show": one line per reason, each with "Include these too" (ticking re-plans with that
+// category in) and a link that expands to the emails themselves. Included categories stay listed, ticked,
+// so they can be left alone again.
 function leftAlonePanel(p, body) {
-  const reasons = Object.entries(p.skipped || {}).filter(([, n]) => n);
-  if (!reasons.length) return null;
+  const keys = { ...REASON_KEY, ...(p.include_keys || {}) };
+  const included = new Set(p.included || body.include || []);
+  const reasons = Object.entries(p.skipped || {}).filter(([why, n]) => n && !included.has(keys[why]));
+  const extra = [...included].filter((k) => INCLUDE_LABEL[k]);
+  if (!reasons.length && !extra.length) return null;
   const total = reasons.reduce((a, [, n]) => a + n, 0);
-  const rows = h("div", { class: "la-rows hidden" }, reasons.map(([why, n]) => {
+  const box = (key, checked) => key ? h("label", { class: "check small la-inc" },
+    h("input", { type: "checkbox", checked, "data-include": key, onchange: () => closeDlg("inc:" + key) }), "Include these too") : null;
+  const rows = h("div", { class: "la-rows" + (extra.length ? "" : " hidden") }, reasons.map(([why, n]) => {
     const list = h("div", {});
     let open = false;
     const show = h("button", { class: "linkish", type: "button", onclick: async () => {
@@ -452,22 +464,32 @@ function leftAlonePanel(p, body) {
         fill(list, mailList(r.messages, { from: true }), r.total > r.messages.length ? h("p", { class: "muted small" }, `Showing ${fmtN(r.messages.length)} of ${fmtN(r.total)}`) : null);
       } catch (e) { list.replaceChildren(h("p", { class: "muted small" }, e.message)); }
     } }, "Show emails");
-    const include = why === "important" ? h("label", { class: "check small" },
-      h("input", { type: "checkbox", id: "dlg-include", onchange: () => closeDlg("replan") }), "Include these too") : null;
     return h("div", { class: "la-row", "data-reason": why },
-      h("div", { class: "la-line" }, h("span", {}, h("b", {}, fmtN(n)), ` ${why}`), include, show),
+      h("div", { class: "la-line" }, h("span", {}, h("b", {}, fmtN(n)), ` ${why}`), box(keys[why], false), show),
       h("div", { class: "note-txt" }, SKIP_NOTES[why] || ""), list);
-  }));
-  const toggle = h("button", { class: "linkish", type: "button", id: "dlg-left-alone", "aria-expanded": "false", onclick: () => {
+  }), extra.map((k) => h("div", { class: "la-row included", "data-reason": INCLUDE_LABEL[k] },
+    h("div", { class: "la-line" }, h("span", {}, h("b", {}, "Included: "), INCLUDE_LABEL[k]), box(k, true)),
+    h("div", { class: "note-txt" + (INCLUDE_CAUTION[k] ? " warn-txt" : "") }, INCLUDE_CAUTION[k] || "They're part of the count above."))));
+  const toggle = h("button", { class: "linkish", type: "button", id: "dlg-left-alone", "aria-expanded": String(!!extra.length), onclick: () => {
     const hidden = rows.classList.toggle("hidden");
     toggle.textContent = hidden ? "show" : "hide";
     toggle.setAttribute("aria-expanded", String(!hidden));
-  } }, "show");
-  return h("div", { class: "left-alone" }, h("div", { class: "la-head" }, icon("shield"), `${plural(total, "email")} left alone`, " — ", toggle), rows);
+  } }, extra.length ? "hide" : "show");
+  const head = total ? `${plural(total, "email")} left alone` : "Nothing else left alone";
+  return h("div", { class: "left-alone" }, h("div", { class: "la-head" }, icon("shield"), head, " — ", toggle), rows);
+}
+
+// what to include anyway; include_important is the older spelling of include: ["important"]
+function includeOf(body) {
+  const inc = new Set(body.include || []);
+  if (body.include_important) inc.add("important");
+  return [...inc];
 }
 
 async function planApply(body, opts = {}) {
   let p;
+  const { include_important: _legacy, ...rest } = body;
+  body = { ...rest, include: includeOf(body) };
   try { p = await api("plan", body); } catch (e) { return toast(e.message); }
   const unsub = opts.unsubscribe && opts.unsubscribe.length
     ? h("input", { type: "checkbox", checked: true, id: "dlg-unsub" }) : null;
@@ -478,13 +500,14 @@ async function planApply(body, opts = {}) {
     [h("div", { class: "plan-count" }, fmtN(p.count), h("small", {}, p.count === 1 ? "email" : "emails")), h("p", { class: "plan-desc" }, p.description),
       who.length > 1 ? h("p", { class: "muted small" }, "From: " + who.slice(0, 8).join(", ") + (who.length > 8 ? ` and ${who.length - 8} more` : "")) : null,
       refused.length ? h("ul", { class: "plan-notes" }, refused.map((n) => h("li", {}, n))) : null,
-      body.include_important ? h("p", { class: "muted small" }, "Important emails are included. Starred emails always stay excluded.",
-        " ", h("button", { class: "linkish", type: "button", onclick: () => closeDlg("replan") }, "Leave important ones alone")) : null,
       leftAlonePanel(p, body),
       danger && p.count ? h("p", { class: "muted small" }, "They go to Gmail's Trash and can be restored for 30 days, or undone from History.") : null,
       unsub ? h("label", { class: "check unsub-opt" }, unsub, `Also unsubscribe from these ${opts.unsubscribe.length} list${opts.unsubscribe.length === 1 ? "" : "s"} first (can't be undone)`) : null],
     p.count || unsub ? (danger ? "Move to Trash" : "Apply") : null, danger);
-  if (res === "replan") return planApply({ ...body, include_important: !body.include_important }, opts);
+  if (typeof res === "string" && res.startsWith("inc:")) {  // a box was ticked: re-plan with that category in or out
+    const key = res.slice(4);
+    return planApply({ ...body, include: body.include.includes(key) ? body.include.filter((k) => k !== key) : [...body.include, key] }, opts);
+  }
   if (res !== "ok") return;
   let unsubRes = null;
   if (unsub && unsub.checked) unsubRes = await unsubscribeMany(opts.unsubscribe);
@@ -505,14 +528,14 @@ function sourceSelect(id, value = "inbox") {
   sel.value = value;
   return sel;
 }
-async function moveDialog(target) {
+async function moveDialog(target, from = "inbox") {
   await loadFolders();
   const to = h("input", { list: "folder-list", placeholder: "Shopping/Amazon", required: true });
-  const src = sourceSelect("dlg-src");
+  const src = sourceSelect("dlg-src", from);
   const imp = h("input", { type: "checkbox" });
   const ok = await ask("Move to a folder", [h("label", {}, "To folder", to), h("label", {}, "From", src),
     h("label", { class: "check" }, imp, "Include mail Gmail marked important")], "Preview");
-  if (ok && to.value.trim()) planApply({ kind: "move", target, label: to.value.trim(), source: src.value, include_important: imp.checked });
+  if (ok && to.value.trim()) planApply({ kind: "move", target, label: to.value.trim(), source: src.value, include: imp.checked ? ["important"] : [] });
 }
 async function labelDialog(target) {
   await loadFolders();
@@ -1009,12 +1032,12 @@ function reviewWin(w) {
   if (!senders.length) return toast("Every sender is unticked: tick at least one");
   planApply({ kind: w.action.kind, target: { senders }, label: w.action.label || null }, { unsubscribe: w.unsubscribe ? senders : null });
 }
-function bars(el, rows, label, value) {
+function bars(el, rows, label, value, fmt = fmtSize) {
   const max = Math.max(1, ...rows.map(value));
   el.replaceChildren(...(rows.length ? rows.map((r) => {
     const fill = h("span", { class: "fill" });
     fill.style.width = Math.max(1, (100 * value(r)) / max) + "%"; // CSSOM: allowed by the CSP, unlike style attributes
-    return h("div", { class: "sbar" }, h("span", { class: "bl", title: label(r) }, label(r)), h("span", { class: "track" }, fill), h("span", { class: "bv" }, fmtSize(value(r))));
+    return h("div", { class: "sbar" }, h("span", { class: "bl", title: label(r) }, label(r)), h("span", { class: "track" }, fill), h("span", { class: "bv" }, fmt(value(r))));
   }) : [h("p", { class: "muted small" }, "No data yet.")]));
 }
 async function loadStorage() {
@@ -1247,9 +1270,388 @@ function applyTheme(t) {
 async function refreshAll() {
   await refreshStatus();
   S.allSenders = null;
-  const jobs = [reloadList(), loadFolders().then(loadMerges), loadRules(), loadLargest(), refreshHistory(), loadWins(), loadStorage(), loadViews()];
+  const jobs = [reloadList(), loadFolders().then(loadMerges), loadRules(), loadLargest(), refreshHistory(), loadWins(), loadStorage(), loadViews(), loadFolderPage()];
+  if (S.tab === "cleanup") jobs.push(loadCleanup());
   if (S.tab === "filter") jobs.push(runFilter());
   await Promise.all(jobs);
+}
+
+// ---------- folders: every folder in a tree, with rename, move, merge and delete ----------
+S.fd = { rows: [], sel: new Set(), closed: new Set(), q: "", sort: UI.fdSort || "name", editing: null, suggestions: [] };
+
+async function loadFolderPage() {
+  let r;
+  try { r = await api("folders/manage"); } catch (e) { return fill($("#fd-tree"), h("li", { class: "muted" }, e.message)); }
+  S.fd.rows = r.folders;
+  S.fd.suggestions = r.suggestions || [];
+  const ids = new Set(r.folders.map((f) => f.id));
+  for (const id of [...S.fd.sel]) if (!ids.has(id)) S.fd.sel.delete(id);
+  const o = r.overview;
+  const unread = r.folders.reduce((a, f) => a + (f.unread || 0), 0);
+  const emptyBtn = o.empty ? h("button", { class: "btn sm", type: "button", id: "fd-del-empty", onclick: () => deleteFolders(o.empty_ids, `Delete ${plural(o.empty, "empty folder")}?`) },
+    icon("trash"), `Delete ${fmtN(o.empty)} empty`) : null;
+  fill($("#fd-cards"),
+    h("div", { class: "card" }, h("div", { class: "k" }, icon("folders"), "Folders"), h("div", { class: "v" }, fmtN(o.count))),
+    h("div", { class: "card" }, h("div", { class: "k" }, icon("folder"), "Empty folders"), h("div", { class: "v card-v-row" }, fmtN(o.empty), emptyBtn)),
+    h("div", { class: "card" }, h("div", { class: "k" }, icon("folder"), "Small folders"), h("div", { class: "v" }, fmtN(o.small)), h("div", { class: "sub" }, "1–3 emails each")),
+    h("div", { class: "card" }, h("div", { class: "k" }, icon("mail"), "Unread in folders"), h("div", { class: "v" }, fmtN(unread))));
+  renderFolderSuggestions();
+  renderFolderTree();
+}
+
+function renderFolderSuggestions() {
+  const list = S.fd.suggestions;
+  $("#fd-sugg-panel").classList.toggle("hidden", !list.length);
+  fill($("#fd-sugg"), list.map((m) => h("div", { class: "tidy-item no-cb" },
+    h("div", {},
+      h("div", { class: "from" }, "Merge ", m.merge.map((f) => pill("", `${f.name} · ${fmtN(f.count)}`))),
+      h("div", { class: "into" }, "into ", h("b", {}, m.into.name)),
+      h("div", { class: "reason" }, m.reason)),
+    h("button", { class: "btn sm", type: "button", onclick: () => folderOp({ op: "merge_many", ids: m.merge.map((f) => f.id), into: m.into.id }) }, icon("move"), "Merge"))));
+}
+
+// the rows to show: the tree (siblings sorted), or the matches when searching
+function folderRows() {
+  const q = S.fd.q.trim().toLowerCase();
+  const rows = S.fd.rows;
+  const cmp = { name: (a, b) => a.leaf.localeCompare(b.leaf, undefined, { sensitivity: "base" }),
+    count: (a, b) => (b.total || 0) - (a.total || 0) || a.leaf.localeCompare(b.leaf), size: (a, b) => (b.size || 0) - (a.size || 0) || a.leaf.localeCompare(b.leaf) }[S.fd.sort];
+  if (q) return rows.filter((f) => f.name.toLowerCase().includes(q)).sort(cmp).map((f) => ({ f, flat: true }));
+  const names = new Set(rows.map((f) => f.name));
+  const kids = new Map();
+  for (const f of rows) {
+    const parent = f.parent && names.has(f.parent) ? f.parent : "";  // a parent Gmail lost: show it at the top
+    if (!kids.has(parent)) kids.set(parent, []);
+    kids.get(parent).push(f);
+  }
+  const out = [];
+  const walk = (parent, depth) => {
+    for (const f of (kids.get(parent) || []).sort(cmp)) {
+      out.push({ f, depth, hasKids: kids.has(f.name) });
+      if (!S.fd.closed.has(f.name)) walk(f.name, depth + 1);
+    }
+  };
+  walk("", 0);
+  return out;
+}
+
+function renderFolderTree() {
+  const rows = folderRows();
+  $("#fd-empty").classList.toggle("hidden", rows.length > 0);
+  $("#fd-empty b").textContent = S.fd.rows.length ? "No folder matches" : "No folders yet";
+  fill($("#fd-tree"), rows.map(({ f, depth, hasKids, flat }) => {
+    const sel = S.fd.sel.has(f.id);
+    const caret = hasKids ? h("button", { class: "icon-btn caret" + (S.fd.closed.has(f.name) ? " shut" : ""), type: "button",
+      "aria-label": (S.fd.closed.has(f.name) ? "Expand " : "Collapse ") + f.name, "aria-expanded": String(!S.fd.closed.has(f.name)),
+      onclick: () => { S.fd.closed.has(f.name) ? S.fd.closed.delete(f.name) : S.fd.closed.add(f.name); renderFolderTree(); } }, icon("chevron"))
+      : h("span", { class: "caret-gap" });
+    const editing = S.fd.editing === f.id;
+    const name = editing ? renameEditor(f) : h("span", { class: "fd-name", title: f.name }, icon("folder"),
+      flat && f.parent ? h("span", { class: "muted" }, f.parent + "/") : null, h("span", { class: "leaf" }, f.leaf));
+    const ind = h("div", { class: "fd-main" }, h("input", { type: "checkbox", checked: sel, "aria-label": "Select " + f.name,
+      onchange: (e) => { e.target.checked ? S.fd.sel.add(f.id) : S.fd.sel.delete(f.id); e.target.closest("li").classList.toggle("sel", e.target.checked); fdSelBar(); } }),
+      caret, name);
+    ind.style.paddingLeft = (flat ? 0 : depth * (innerWidth <= 560 ? 12 : 20)) + "px";  // CSSOM: allowed by the CSP, unlike style attributes
+    return h("li", { class: "fd-row" + (sel ? " sel" : ""), "data-folder": f.name },
+      ind,
+      h("span", { class: "fd-num", title: "Emails" }, fmtN(f.total || 0)),
+      h("span", { class: "fd-num fd-unread" + (f.unread ? "" : " zero"), title: "Unread" }, f.unread ? fmtN(f.unread) : "–"),
+      h("span", { class: "fd-num hide-sm", title: "Size" }, f.size ? fmtSize(f.size) : "–"),
+      h("span", { class: "fd-when hide-sm", title: f.newest ? exact(f.newest) : "" }, f.newest ? fmtDate(f.newest) : "–"),
+      h("span", { class: "row-actions fd-actions" },
+        h("a", { class: "icon-btn gmail-link hide-sm", href: f.gmail_url, target: "_blank", rel: "noopener noreferrer", title: "Open in Gmail", "aria-label": `Open ${f.name} in Gmail` }, icon("external")),
+        ib("eye", `Show the emails in ${f.name}`, () => openFilter({ label_ids: [f.id] }), "hide-sm"),
+        ib("tag", `Rename ${f.name}`, () => { S.fd.editing = f.id; renderFolderTree(); }),
+        moreMenu(f)));
+  }));
+  const shown = new Set(rows.map((r) => r.f.id));
+  $("#fd-sel-all").checked = rows.length > 0 && rows.every((r) => S.fd.sel.has(r.f.id));
+  $("#fd-sel-all").indeterminate = !$("#fd-sel-all").checked && [...S.fd.sel].some((id) => shown.has(id));
+  fdSelBar();
+  const ed = $("#fd-tree .fd-edit input");
+  if (ed) { ed.focus(); ed.select(); }
+}
+
+function renameEditor(f) {
+  const input = h("input", { value: f.name, "aria-label": "New name for " + f.name });
+  const save = async () => {
+    const v = input.value.trim().replace(/\/+$/, "");
+    S.fd.editing = null;
+    if (!v || v === f.name) return renderFolderTree();
+    renderFolderTree();
+    await folderOp({ op: "rename", id: f.id, name: v });
+  };
+  input.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); save(); }
+    if (e.key === "Escape") { e.preventDefault(); S.fd.editing = null; renderFolderTree(); }
+  };
+  return h("span", { class: "fd-edit" }, input,
+    h("button", { class: "btn sm primary", type: "button", onclick: save }, "Save"),
+    h("button", { class: "btn sm", type: "button", onclick: () => { S.fd.editing = null; renderFolderTree(); } }, "Cancel"),
+    f.children ? h("span", { class: "muted small" }, `also renames ${plural(f.children, "sub-folder")}`) : null);
+}
+
+// the ⋯ menu: the rarer actions
+let openMenu = null;
+function closeFolderMenu() { if (openMenu) { openMenu.remove(); openMenu = null; } }
+document.addEventListener("click", (e) => { if (openMenu && !openMenu.contains(e.target) && !e.target.closest(".more-btn")) closeFolderMenu(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeFolderMenu(); });
+function moreMenu(f) {
+  const wrap = h("span", { class: "more-wrap" });
+  const btn = h("button", { class: "icon-btn more-btn", type: "button", title: "More", "aria-label": `More for ${f.name}`, "aria-haspopup": "menu", onclick: () => {
+    const was = openMenu && openMenu.parentNode === wrap;
+    closeFolderMenu();
+    if (was) return;
+    const item = (ic, text, fn, cls = "") => h("button", { type: "button", role: "menuitem", class: cls, onclick: () => { closeFolderMenu(); fn(); } }, icon(ic), text);
+    openMenu = h("div", { class: "menu fd-menu", role: "menu" },
+      item("external", "Open in Gmail", () => window.open(f.gmail_url, "_blank", "noopener,noreferrer")),
+      item("eye", "Show emails", () => openFilter({ label_ids: [f.id] })),
+      item("plus", "New sub-folder", () => newFolder(f.name + "/")),
+      item("move", "Move into…", () => moveFolderInto(f)),
+      item("folders", "Merge into…", () => mergeFolderInto(f)),
+      h("div", { class: "sep" }),
+      item("trash", "Delete", () => deleteFolders([f.id]), "danger-txt"));
+    wrap.append(openMenu);
+    $("button", openMenu).focus();
+  } }, icon("more"));
+  wrap.append(btn);
+  return wrap;
+}
+
+function fdSelBar() {
+  const n = S.fd.sel.size;
+  $("#fd-selbar").classList.toggle("hidden", !n);
+  $("#fd-sel-n").textContent = `${plural(n, "folder")} selected`;
+}
+
+async function folderOp(body) {
+  const r = await runJob(api("folders/run", body));
+  if (r) toast(r.description || "Done");
+  S.fd.sel.clear();
+  await loadFolderPage();
+  return r;
+}
+
+function folderSelect(exclude, extra) {
+  const sel = h("select", {}, extra || null, S.fd.rows.filter((x) => !exclude(x)).map((x) => h("option", { value: x.id }, x.name)));
+  return sel;
+}
+
+async function newFolder(prefix = "") {
+  const name = h("input", { value: prefix, placeholder: "Shopping/Amazon", "aria-label": "Folder name" });
+  const p = askRaw(prefix ? "New sub-folder" : "New folder", [h("label", {}, "Name", name), h("p", { class: "muted small" }, "Use / to nest: Travel/2026 makes Travel too if it's missing.")], "Create");
+  name.focus();
+  name.setSelectionRange(name.value.length, name.value.length);
+  if ((await p) !== "ok" || !name.value.trim().replace(/\/+$/, "")) return;
+  await folderOp({ op: "create", name: name.value.trim().replace(/\/+$/, "") });
+}
+
+async function moveFolderInto(f) {
+  const to = folderSelect((x) => x.id === f.id || x.name.startsWith(f.name + "/") || x.name === f.parent, h("option", { value: "" }, "(Top level)"));
+  if (!f.parent) to.querySelector('option[value=""]').remove();
+  if (!to.options.length) return toast("There's no other folder to move it into");
+  if (!(await ask(`Move "${f.name}"`, [h("label", {}, "Into", to),
+    h("p", { class: "muted small" }, `It keeps its name (${f.leaf})` + (f.children ? ` and takes its ${plural(f.children, "sub-folder")} along.` : "."))], "Move"))) return;
+  await folderOp({ op: "move", id: f.id, parent: to.value });
+}
+
+async function mergeFolderInto(f) {
+  const to = folderSelect((x) => x.id === f.id);
+  if (!to.options.length) return toast("Create another folder first");
+  if (!(await ask(`Merge "${f.name}"`, [h("label", {}, `Move its ${plural(f.total || 0, "email")} into`, to),
+    h("p", { class: "muted small" }, `"${f.name}" is deleted afterwards. This can't be undone automatically.`)], "Merge"))) return;
+  await folderOp({ op: "merge", id: f.id, into: to.value });
+}
+
+async function mergeSelected() {
+  const ids = [...S.fd.sel];
+  const to = folderSelect((x) => ids.includes(x.id));
+  if (!to.options.length) return toast("Leave at least one folder unticked to merge into");
+  if (!(await ask(`Merge ${plural(ids.length, "folder")}`, [h("label", {}, "Into", to),
+    h("p", { class: "muted small" }, "Their emails move into it, then the merged folders are deleted. This can't be undone automatically.")], "Merge"))) return;
+  await folderOp({ op: "merge_many", ids, into: to.value });
+}
+
+// delete: the mail is kept (it only loses the folder); a folder with mail in it needs an explicit tick
+async function deleteFolders(ids, title) {
+  const fs = ids.map((id) => S.fd.rows.find((x) => x.id === id)).filter(Boolean);
+  if (!fs.length) return;
+  const mail = fs.reduce((a, f) => a + (f.total || 0), 0);
+  const full = fs.filter((f) => f.total);
+  const sure = full.length ? h("input", { type: "checkbox", id: "fd-del-sure" }) : null;
+  const p = askRaw(title || (fs.length === 1 ? `Delete "${fs[0].name}"?` : `Delete ${plural(fs.length, "folder")}?`), [
+    fs.length > 1 ? h("ul", { class: "plan-notes" }, fs.slice(0, 8).map((f) => h("li", {}, `${f.name} (${plural(f.total || 0, "email")})`)), fs.length > 8 ? h("li", {}, `and ${fs.length - 8} more`) : null) : null,
+    h("p", {}, mail ? `The ${plural(mail, "email")} in ${fs.length === 1 ? "it are" : "them are"} kept, in All Mail and any other folders: they only lose this label.` : (fs.length === 1 ? "It's empty." : "They're all empty.")),
+    fs.some((f) => f.children && !ids.includes(S.fd.rows.find((x) => x.parent === f.name)?.id)) ? h("p", { class: "muted small" }, "Sub-folders stay, at their current names.") : null,
+    h("p", { class: "muted small" }, "Deleting a folder can't be undone."),
+    sure ? h("label", { class: "check warn-txt" }, sure, `Yes, delete ${full.length === 1 ? "this folder" : "these folders"} even though ${full.length === 1 ? "it holds" : "they hold"} mail`) : null,
+  ], fs.length === 1 ? "Delete folder" : `Delete ${fs.length} folders`, true);
+  const ok = $("#dlg-ok");
+  if (sure) { ok.disabled = true; sure.onchange = () => { ok.disabled = !sure.checked; }; }
+  const res = await p;
+  ok.disabled = false;
+  if (res !== "ok") return;
+  await folderOp(fs.length === 1 ? { op: "delete", id: fs[0].id, force: !!full.length } : { op: "delete_many", ids: fs.map((f) => f.id), force: !!full.length });
+}
+
+// ---------- archive & trash ----------
+S.ct = { view: UI.ct === "trash" ? "trash" : "archive", arRows: [], arSel: new Set(), trRows: [], trSel: new Set(), trToken: null, trSeq: 0 };
+
+// days in an age bucket's lower bound: the engine's own number, else read from the label ("1–2 years" → 365)
+function bucketDays(b) {
+  for (const k of ["older_than_days", "min_days", "days"]) if (Number.isFinite(b[k])) return b[k];
+  const t = String(b.bucket || "").toLowerCase();
+  if (/^(<|under|less|last|within|newer)/.test(t)) return 0;
+  const m = t.match(/(\d+(?:\.\d+)?)\s*(?:[-–]\s*\d+(?:\.\d+)?\s*|\+\s*)?(d|day|w|week|m|mo|month|y|yr|year)/);
+  if (!m) return null;
+  const unit = { d: 1, w: 7, m: 30, y: 365 }[m[2][0]];
+  return Math.round(parseFloat(m[1]) * unit);
+}
+
+function showCleanup(view) {
+  S.ct.view = view;
+  saveUI({ ct: view });
+  $$("#ct-seg button").forEach((b) => { const on = b.dataset.ct === view; b.classList.toggle("on", on); b.setAttribute("aria-selected", String(on)); });
+  $("#ct-archive").classList.toggle("hidden", view !== "archive");
+  $("#ct-trash").classList.toggle("hidden", view !== "trash");
+  return view === "archive" ? loadArchive() : loadTrash();
+}
+const loadCleanup = () => showCleanup(S.ct.view);
+
+async function loadArchive() {
+  let s;
+  try { s = await api("archive/summary"); } catch (e) { return fill($("#ar-cards"), h("div", { class: "card" }, h("div", { class: "k" }, icon("info"), "Archive"), h("div", { class: "sub" }, e.message))); }
+  const only = s.only_archived || { count: 0, bytes: 0 };
+  const ages = (s.by_age || []).map((b) => ({ ...b, days: bucketDays(b) }));
+  const olderYear = ages.filter((b) => b.days != null && b.days >= 365).reduce((a, b) => a + b.count, 0);
+  fill($("#ar-cards"),
+    h("div", { class: "card big" }, h("div", { class: "k" }, icon("archive"), "Archived emails"), h("div", { class: "v" }, fmtN(s.total)), h("div", { class: "sub" }, "Out of the inbox, not in Trash")),
+    h("div", { class: "card big" }, h("div", { class: "k" }, icon("drive"), "Space they use"), h("div", { class: "v" }, fmtSize(s.bytes))),
+    h("div", { class: "card" }, h("div", { class: "k" }, icon("folder"), "In no folder"), h("div", { class: "v" }, fmtN(only.count)),
+      h("div", { class: "sub" }, fmtSize(only.bytes), only.count ? [" · ", h("button", { class: "linkish", type: "button", id: "ar-file", onclick: () => showTab("organize") }, "File the unfiled")] : null)),
+    h("div", { class: "card" }, h("div", { class: "k" }, icon("calendar"), "Over a year old"), h("div", { class: "v" }, fmtN(olderYear))));
+  // age bars: each with Show in Filter when the bucket has a lower bound
+  const max = Math.max(1, ...ages.map((b) => b.count));
+  fill($("#ar-age"), ages.length ? ages.map((b) => {
+    const f = h("span", { class: "fill" });
+    f.style.width = Math.max(1, (100 * b.count) / max) + "%";
+    return h("div", { class: "sbar ar-sbar" }, h("span", { class: "bl", title: b.bucket }, b.bucket), h("span", { class: "track" }, f),
+      h("span", { class: "bv" }, `${fmtN(b.count)} · ${fmtSize(b.bytes)}`),
+      b.days != null && b.count ? h("button", { class: "linkish small", type: "button", onclick: () => openFilter({ in_inbox: false, ...(b.days ? { older_than_days: b.days } : {}) }, "date_asc") }, "Show") : h("span", {}));
+  }) : h("p", { class: "muted small" }, "No archived mail."));
+  // shortcuts: trash old archived mail in one go (through the usual preview)
+  const count = (days) => ages.filter((b) => b.days != null && b.days >= days).reduce((a, b) => a + b.count, 0);
+  fill($("#ar-shortcuts"), [[365, "1 year"], [730, "2 years"], [1825, "5 years"]].map(([days, txt]) => h("div", { class: "ct-shortcut" },
+    icon("trash"), h("span", { class: "t" }, `Trash archived mail older than ${txt}`, h("small", {}, ages.length ? `about ${plural(count(days), "email")}` : "")),
+    h("button", { class: "linkish small", type: "button", onclick: () => openFilter({ in_inbox: false, older_than_days: days }, "date_asc") }, "Show in Filter"),
+    h("button", { class: "btn sm danger", type: "button", "data-days": days, onclick: () => planApply({ kind: "trash", target: { filter: { in_inbox: false, older_than_days: days } } }) }, "Preview"))),
+  only.count ? h("div", { class: "ct-shortcut" }, icon("folder"), h("span", { class: "t" }, "File the unfiled", h("small", {}, `${plural(only.count, "email")} in no folder: Organize suggests where they go`)),
+    h("button", { class: "btn sm", type: "button", onclick: () => showTab("organize") }, "Organize")) : null);
+  S.ct.arRows = s.by_sender || [];
+  const have = new Set(S.ct.arRows.map((r) => r.from_addr));
+  for (const a of [...S.ct.arSel]) if (!have.has(a)) S.ct.arSel.delete(a);
+  renderArchiveSenders();
+}
+
+function renderArchiveSenders() {
+  const rows = S.ct.arRows;
+  $("#ar-empty").classList.toggle("hidden", rows.length > 0);
+  $("#ar-table").closest(".table-wrap").classList.toggle("hidden", !rows.length);
+  $("#ar-table tbody").replaceChildren(...rows.map((r) => {
+    const sel = S.ct.arSel.has(r.from_addr);
+    const t = { archived_from: [r.from_addr] };
+    return h("tr", { class: sel ? "sel" : "" },
+      h("td", { class: "cb" }, h("input", { type: "checkbox", checked: sel, "aria-label": "Select " + (r.name || r.from_addr),
+        onchange: (e) => { e.target.checked ? S.ct.arSel.add(r.from_addr) : S.ct.arSel.delete(r.from_addr); e.target.closest("tr").classList.toggle("sel", e.target.checked); arSelInfo(); } })),
+      h("td", {}, h("div", { class: "sender-cell" }, avatar(r.name, r.from_addr), h("div", { class: "who" }, h("div", { class: "name" }, r.name || r.from_addr), r.name ? h("div", { class: "addr" }, r.from_addr) : null))),
+      h("td", { class: "r" }, fmtN(r.count)), h("td", { class: "r" }, fmtSize(r.bytes)),
+      h("td", { class: "when hide-sm", title: r.newest ? exact(r.newest) : "" }, r.newest ? fmtDate(r.newest) : ""),
+      h("td", { class: "row-actions" },
+        r.gmail_url ? h("a", { class: "icon-btn gmail-link", href: r.gmail_url, target: "_blank", rel: "noopener noreferrer", title: "Open in Gmail", "aria-label": "Open in Gmail" }, icon("external")) : null,
+        ib("eye", "Show in Filter", () => openFilter({ from: r.from_addr, in_inbox: false })),
+        ib("move", "Move to a folder…", () => moveDialog(t, "all")),
+        ib("trash", "Move their archived mail to Trash", () => planApply({ kind: "trash", target: t }), "danger")));
+  }));
+  $("#ar-sel-all").checked = rows.length > 0 && rows.every((r) => S.ct.arSel.has(r.from_addr));
+  arSelInfo();
+}
+function arSelInfo() {
+  const n = S.ct.arSel.size;
+  $("#ar-sel-info").textContent = n ? `${plural(n, "sender")} selected` : "Tick senders to trash or move their archived mail";
+  $("#ar-trash").disabled = $("#ar-move").disabled = !n;
+}
+
+async function loadTrash(more = false) {
+  const seq = ++S.ct.trSeq;
+  if (!more) {
+    S.ct.trToken = null;
+    api("trash/summary").then((s) => seq === S.ct.trSeq && renderTrashHead(s)).catch((e) => fill($("#tr-head"), h("p", { class: "muted" }, e.message)));
+    loadTrashSenders();
+  }
+  let r;
+  try {
+    const q = new URLSearchParams({ limit: 50 });
+    if (more && S.ct.trToken) q.set("token", S.ct.trToken);
+    r = await api("trash/page?" + q);
+  } catch (e) { return toast(e.message); }
+  if (seq !== S.ct.trSeq) return;
+  S.ct.trRows = more ? S.ct.trRows.concat(r.rows) : r.rows;
+  S.ct.trToken = r.next_page_token || null;
+  const have = new Set(S.ct.trRows.map((m) => m.id));
+  for (const id of [...S.ct.trSel]) if (!have.has(id)) S.ct.trSel.delete(id);
+  renderTrashRows();
+}
+
+function renderTrashHead(s) {
+  const days = s.auto_delete_days || 30;
+  fill($("#tr-head"),
+    h("div", { class: "th-main" },
+      h("div", { class: "th-n" }, `${fmtN(s.count)} ${s.count === 1 ? "email" : "emails"} in Trash`, s.unread ? h("small", {}, `${fmtN(s.unread)} unread`) : null),
+      h("p", {}, `Gmail deletes them permanently after ${days} days.`),
+      h("div", { class: "th-note" }, icon("info"), "This app never deletes mail permanently, by design: emptying Trash happens in Gmail, where you can see what goes.")),
+    s.gmail_url ? h("a", { class: "btn danger", id: "tr-empty-gmail", href: s.gmail_url, target: "_blank", rel: "noopener noreferrer" }, icon("external"), "Empty Trash in Gmail ↗") : null);
+}
+
+function renderTrashRows() {
+  const rows = S.ct.trRows;
+  $("#tr-empty").classList.toggle("hidden", rows.length > 0);
+  $("#tr-table").closest(".table-wrap").classList.toggle("hidden", !rows.length);
+  $("#tr-more").classList.toggle("hidden", !S.ct.trToken);
+  $("#tr-table tbody").replaceChildren(...rows.map((m) => {
+    const sel = S.ct.trSel.has(m.id);
+    return h("tr", { class: sel ? "sel" : "" },
+      h("td", { class: "cb" }, h("input", { type: "checkbox", checked: sel, "aria-label": "Select " + (m.subject || "email"),
+        onchange: (e) => { e.target.checked ? S.ct.trSel.add(m.id) : S.ct.trSel.delete(m.id); e.target.closest("tr").classList.toggle("sel", e.target.checked); trSelInfo(); } })),
+      h("td", { class: "subject-cell" }, h("div", { class: "s" }, m.subject || "(no subject)"), h("div", { class: "snip show-sm" }, m.from_name || m.from_addr)),
+      h("td", { class: "hide-sm" }, h("div", { class: "name" }, m.from_name || m.from_addr), m.from_name ? h("div", { class: "addr" }, m.from_addr) : null),
+      h("td", { class: "r hide-sm" }, m.size ? fmtSize(m.size) : ""), h("td", { class: "when", title: exact(m.date) }, fmtDate(m.date)),
+      h("td", { class: "row-actions" },
+        m.gmail_url ? h("a", { class: "icon-btn gmail-link", href: m.gmail_url, target: "_blank", rel: "noopener noreferrer", title: "Open in Gmail", "aria-label": "Open in Gmail" }, icon("external")) : null,
+        h("button", { class: "btn sm", type: "button", onclick: () => restoreTrash([m.id]) }, icon("undo"), "Restore")));
+  }));
+  $("#tr-sel-all").checked = rows.length > 0 && rows.every((m) => S.ct.trSel.has(m.id));
+  trSelInfo();
+}
+function trSelInfo() {
+  const n = S.ct.trSel.size;
+  $("#tr-sel-info").textContent = n ? `${plural(n, "email")} selected` : "";
+  $("#tr-restore").disabled = !n;
+  $("#tr-restore").lastChild.textContent = n ? `Restore ${fmtN(n)}` : "Restore";
+}
+
+async function restoreTrash(ids) {
+  const r = await runJob(api("trash/restore", { ids }));
+  if (!r) return;
+  S.ct.trSel.clear();
+  toast(`Restored ${plural(r.restored, "email")}`, r.action_id ? { label: "Undo", fn: () => undo(r.action_id) } : null);
+  loadTrash();
+}
+
+async function loadTrashSenders() {
+  let r;
+  try { r = await api("trash/senders"); } catch (e) { r = { available: false, senders: [] }; }
+  $("#tr-senders-panel").classList.toggle("hidden", !r.available || !r.senders.length);
+  if (r.available) bars($("#tr-senders"), r.senders.slice(0, 10), (s) => s.from_addr, (s) => s.count, (n) => plural(n, "email"));
 }
 
 // ---------- wiring ----------
@@ -1265,6 +1667,8 @@ $$(".tabs button").forEach((b) => b.onclick = () => {
   $$(".tabs button").forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-selected", String(x === b)); });
   $$(".tab").forEach((t) => t.classList.toggle("hidden", t.id !== "tab-" + b.dataset.tab));
   if (S.tab === "filter" && !S.fl.res) runFilter();
+  if (S.tab === "cleanup") loadCleanup();
+  if (S.tab === "folders") loadFolderPage();
   renderBulk();
   closeMenu();
 });
@@ -1345,9 +1749,27 @@ $("#move-form").onsubmit = (e) => {
   e.preventDefault();
   const kind = $("#mv-target").value, v = $("#mv-value").value.trim();
   const target = kind === "senders" ? { senders: v.split(",").map((s) => s.trim()).filter(Boolean) } : { [kind]: v };
-  planApply({ kind: "move", target, label: $("#mv-to").value.trim(), source: $("#mv-source").value, include_important: $("#mv-important").checked });
+  planApply({ kind: "move", target, label: $("#mv-to").value.trim(), source: $("#mv-source").value, include: $("#mv-important").checked ? ["important"] : [] });
 };
 $("#st-load").onclick = loadStructure;
+// archive & trash
+$$("#ct-seg button").forEach((b) => b.onclick = () => showCleanup(b.dataset.ct));
+$("#ar-sel-all").onchange = (e) => { S.ct.arRows.forEach((r) => e.target.checked ? S.ct.arSel.add(r.from_addr) : S.ct.arSel.delete(r.from_addr)); renderArchiveSenders(); };
+$("#ar-trash").onclick = () => planApply({ kind: "trash", target: { archived_from: [...S.ct.arSel] } });
+$("#ar-move").onclick = () => moveDialog({ archived_from: [...S.ct.arSel] }, "all");
+$("#tr-sel-all").onchange = (e) => { S.ct.trRows.forEach((m) => e.target.checked ? S.ct.trSel.add(m.id) : S.ct.trSel.delete(m.id)); renderTrashRows(); };
+$("#tr-restore").onclick = () => S.ct.trSel.size && restoreTrash([...S.ct.trSel]);
+$("#tr-more").onclick = () => loadTrash(true);
+// folders
+$("#fd-search").oninput = (e) => { S.fd.q = e.target.value; renderFolderTree(); };
+$("#fd-sort").value = S.fd.sort;
+$("#fd-sort").onchange = (e) => { S.fd.sort = e.target.value; saveUI({ fdSort: S.fd.sort }); renderFolderTree(); };
+$("#fd-new").onclick = () => newFolder();
+$("#fd-sel-all").onchange = (e) => { folderRows().forEach(({ f }) => e.target.checked ? S.fd.sel.add(f.id) : S.fd.sel.delete(f.id)); renderFolderTree(); };
+$("#fd-merge-sel").onclick = mergeSelected;
+$("#fd-del-sel").onclick = () => deleteFolders([...S.fd.sel]);
+$("#fd-sel-clear").onclick = () => { S.fd.sel.clear(); renderFolderTree(); };
+$("#org-manage").onclick = () => showTab("folders");
 $("#st-apply").onclick = applyStructure;
 // the main switch sets every folder's Auto-file; any change updates the count of rules to be created
 $("#st-filters").onchange = () => { $$("#structure .st-auto").forEach((i) => { i.checked = $("#st-filters").checked; }); stCount(); };

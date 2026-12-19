@@ -184,10 +184,12 @@ class Gmail:
     def profile(self) -> dict:
         return self._call("GET", "/profile")
 
-    def list_ids(self, query: str = "", label: str | None = None, limit: int | None = None) -> Iterator[str]:
+    def list_ids(self, query: str = "", label: str | None = None, limit: int | None = None, include_spam_trash: bool = False) -> Iterator[str]:
         params = {"maxResults": 500, "q": query}
         if label:
             params["labelIds"] = label
+        if include_spam_trash:  # needed to list the Trash (or Spam) itself
+            params["includeSpamTrash"] = "true"
         n, token = 0, None
         while True:
             page = self._call("GET", "/messages", params={**params, **({"pageToken": token} if token else {})})
@@ -199,6 +201,11 @@ class Gmail:
             token = page.get("nextPageToken")
             if not token:
                 return
+
+    def label_info(self, label_id: str) -> dict:
+        """Counts for one label (cheap: no message reads): messagesTotal, messagesUnread, threadsTotal."""
+        d = self._call("GET", f"/labels/{label_id}")
+        return {k: int(d.get(k, 0) or 0) for k in ("messagesTotal", "messagesUnread", "threadsTotal")}
 
     def get_metadata(self, mid: str) -> dict | None:
         try:
