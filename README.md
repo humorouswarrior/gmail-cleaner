@@ -45,7 +45,7 @@ gmail-cleaner demo          # try it on a made-up mailbox: no Google account nee
 
 **Safely**
 - **Nothing is deleted permanently.** The tool's Google permission can't do it.
-- **Starred mail is never touched.** Important mail, the people you write to, your own sent mail and senders you protect are skipped unless you say otherwise.
+- **Starred mail is never touched.** Important mail, your own sent mail and senders you protect are skipped unless you say otherwise.
 - **Every change is previewed first and can be undone** from the history, message by message.
 - **Your mail stays on your computer.** Only headers and Gmail's short previews are read, into a private local cache; bodies and attachments never are. See [Privacy and safety](docs/PRIVACY-AND-SAFETY.md).
 

@@ -42,7 +42,8 @@ def test_move_to_folder_and_undo(env):  # noqa: F811
     assert parent is None
 
 
-def test_move_a_whole_domain_and_a_search(env):  # noqa: F811
+def test_move_a_whole_domain_and_a_search(env, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("GMAIL_CLEANER_PROTECT_PEOPLE", "1")  # the preference (off by default) under test
     mb, g, store = env
     who = actions.senders_in_domain(store, "github.com")
     assert who == ["notifications@github.com"]

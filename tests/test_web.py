@@ -136,7 +136,8 @@ def test_plan_apply_undo(app):
     assert c.ok("/api/history")["actions"][0]["undone_at"]
 
 
-def test_guardrails_show_in_the_preview(app):
+def test_guardrails_show_in_the_preview(app, monkeypatch):
+    monkeypatch.setenv("GMAIL_CLEANER_PROTECT_PEOPLE", "1")  # the preference (off by default) under test
     c, _, _ = app
     p = c.ok("/api/plan", {"kind": "trash", "target": {"senders": ["alex.morgan@gmail.com"]}})
     assert p["count"] == 0 and "written to" in p["refused"]["alex.morgan@gmail.com"]
@@ -387,7 +388,8 @@ def test_sender_rows_carry_safe_unsubscribe_links(app):
     assert d["techweekly.io"]["unsubscribe"][0]["sender"] == "news@techweekly.io"
 
 
-def test_left_alone_panel(app):
+def test_left_alone_panel(app, monkeypatch):
+    monkeypatch.setenv("GMAIL_CLEANER_PROTECT_PEOPLE", "1")  # the preference (off by default) under test
     c, _, _ = app
     p = c.ok("/api/plan", {"kind": "archive", "target": {"senders": ["statements@securebank.com", "alex.morgan@gmail.com"]}})
     assert "important" in p["skipped_kinds"] and "people you write to" in p["skipped_kinds"]

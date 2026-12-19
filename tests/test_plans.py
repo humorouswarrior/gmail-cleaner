@@ -9,7 +9,8 @@ from gmail_cleaner import actions, analyze, fake, insights, sync
 from tests.test_engine import env, template  # noqa: F401  (shared fixtures)
 
 
-def test_skipped_ids_are_kept_per_reason(env):  # noqa: F811
+def test_skipped_ids_are_kept_per_reason(env, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("GMAIL_CLEANER_PROTECT_PEOPLE", "1")  # the preference (off by default) under test
     mb, g, store = env
     star = mb.add("deals@megastore.com", "starred deal", labels=["INBOX", "STARRED"])
     sync.sync(g, store)
@@ -27,7 +28,8 @@ def test_search_plans_describe_the_search(env):  # noqa: F811
     assert "sender" not in p.describe().split(":")[0]
 
 
-def test_plans_for_chosen_emails_keep_the_guardrails(env):  # noqa: F811
+def test_plans_for_chosen_emails_keep_the_guardrails(env, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("GMAIL_CLEANER_PROTECT_PEOPLE", "1")  # the preference (off by default) under test
     mb, g, store = env
     bank = store.message_ids("statements@securebank.com")[:3]  # important
     friend = store.message_ids("alex.morgan@gmail.com")[:2]  # someone you write to

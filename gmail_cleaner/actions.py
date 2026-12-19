@@ -3,7 +3,8 @@
 Guardrails, enforced here so the CLI and the web app behave the same:
   * starred messages are never touched;
   * messages Gmail marked important are left alone unless `include_important`;
-  * senders you've written to, and senders you protected, are refused unless `force`;
+  * senders you protected are refused unless `force` (and, if the "protect people I write to" preference is on,
+    senders you've written to as well; it's off by default);
   * nothing is deleted permanently: "trash" moves to Gmail's Trash (recoverable for 30 days);
   * every change is logged with what's needed to undo it.
 """
@@ -30,6 +31,13 @@ KINDS = {
     "move": "move to a folder (from the inbox, another folder, or all mail)",
 }
 DAY = 86400
+
+
+def guarded_people(store: Store) -> set[str]:
+    """The addresses you've written to, if the "protect people I write to" preference is on (off by default:
+    the user found holding back everyone they had ever emailed more in the way than helpful)."""
+    on = os.environ.get("GMAIL_CLEANER_PROTECT_PEOPLE") or store.get_meta("protect_people", "0")
+    return store.sent_to() if on == "1" else set()
 
 
 class ActionError(Exception):
@@ -108,7 +116,7 @@ def plan(
         raise ActionError(f"unknown action {kind!r} (choose from {', '.join(KINDS)})")
     if kind in ("label", "move") and not (label or "").strip():
         raise ActionError("give a folder (label) name")
-    wrote_to, protected = store.sent_to(), store.protected()
+    wrote_to, protected = guarded_people(store), store.protected()
     p = Plan(kind, [s.lower() for s in senders], [], {"starred": 0, "important": 0}, {}, label, source)
     for sender in p.senders:
         if not force and (sender in protected or sender in wrote_to):
@@ -150,7 +158,7 @@ def _screen(p: Plan, rows, kind: str, source: str, force: bool, include_importan
     """The guardrails for message-level targets (a search, a filter, a selection): skip what the action wouldn't
     change anyway, then your own sent mail, protected senders and people you write to (unless forced), then
     starred and important mail."""
-    wrote_to, protected = store.sent_to(), store.protected()
+    wrote_to, protected = guarded_people(store), store.protected()
     safe = []
     for r in rows:
         if kind == "read" and " UNREAD " not in r["labels"]:

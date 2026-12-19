@@ -30,7 +30,7 @@ These hold for the command line and the web app alike, because they're enforced 
 |---|---|
 | **Starred** mail is never archived, moved, trashed or marked read | always |
 | Mail Gmail marked **Important** is skipped | unless you include it |
-| Senders **you've written to** are refused | unless you force it |
+| Senders **you've written to** are refused | only if you turn on the "protect people I write to" preference (`GMAIL_CLEANER_PROTECT_PEOPLE=1`); off by default |
 | **Protected** senders (your own allowlist) are refused | unless you force it |
 | **Your own sent mail**, if a search matches it, is skipped | unless you force it |
 | Every change is **previewed** first: how many messages, from whom, what was skipped and why | always |

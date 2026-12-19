@@ -159,7 +159,7 @@ Apply to 95 message(s)? [y/N]
 The plan also says what it **skipped** and why:
 - **Starred:** never touched.
 - **Marked important by Gmail:** skipped unless you include it.
-- **People you've written to,** and **protected senders:** refused unless you force it.
+- **Protected senders:** refused unless you force it. (Mail from people you've written to is treated like any other; to hold it back too, set `GMAIL_CLEANER_PROTECT_PEOPLE=1`.)
 - **Your own sent mail,** if a search matched it.
 
 In the web app, the preview opens in a dialog with a confirm button. On the command line, add `--dry-run` to only see the plan, or `--yes` to skip the question (for scripts).
@@ -190,7 +190,7 @@ gmail-cleaner protect boss@company.com      # its mail is never cleaned (unless 
 gmail-cleaner unprotect boss@company.com
 ```
 
-The people you've written to are protected automatically.
+Mail from people you've written to isn't held back automatically: protect the ones that matter.
 
 ## 5. Organise into folders
 

@@ -155,7 +155,8 @@ def test_starred_and_important_are_left_alone(env):
     assert star not in p.ids and p.skipped["starred"] == 1
 
 
-def test_people_you_write_to_and_protected_senders_need_force(env):
+def test_people_you_write_to_and_protected_senders_need_force(env, monkeypatch):
+    monkeypatch.setenv("GMAIL_CLEANER_PROTECT_PEOPLE", "1")  # the preference (off by default) under test
     _, _, store = env
     p = actions.plan(store, "trash", ["alex.morgan@gmail.com"])
     assert p.ids == [] and "written to" in p.refused["alex.morgan@gmail.com"]
@@ -232,3 +233,15 @@ def test_action_log(env):
     log = store.actions()
     assert log[0]["kind"] == "archive" and log[0]["count"] > 0 and log[0]["undoable"]
     assert time.time() - log[0]["at"] < 60
+
+
+def test_people_you_write_to_are_not_held_back_by_default(env, monkeypatch):
+    """The user asked for this guardrail to go: by default, mail from people you've written to is cleaned like any
+    other (starred and important mail, and protected senders, are still left alone)."""
+    monkeypatch.delenv("GMAIL_CLEANER_PROTECT_PEOPLE", raising=False)
+    _, _, store = env
+    p = actions.plan(store, "archive", ["alex.morgan@gmail.com"])
+    assert p.ids and not p.refused and "people you write to" not in p.skipped_ids
+    assert p.skipped["starred"] > 0  # starred mail still is
+    store.set_meta("protect_people", "1")
+    assert "written to" in actions.plan(store, "archive", ["alex.morgan@gmail.com"]).refused["alex.morgan@gmail.com"]

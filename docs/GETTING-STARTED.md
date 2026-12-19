@@ -87,7 +87,7 @@ Click **Review** on one. A preview opens:
 It says exactly how many emails will change, which senders they're from, and what it **skipped** and why:
 - starred emails;
 - emails Gmail marked important;
-- anything from people you've written to.
+- anything from senders you protect.
 
 Nothing happens until you click **Apply** (or **Move to Trash**). Afterwards, a message appears with an **Undo** button.
 
@@ -115,7 +115,7 @@ Useful things to try:
 
 The buttons on each row: **Archive** (out of the inbox, kept in All Mail), **Move** (into a folder, see the next step), **Unsubscribe**, and **Trash**.
 
-If there's a sender you never want touched, a family member or your employer, click their name and choose **Protect**. The people you've written to are protected automatically.
+If there's a sender you never want touched, a family member or your employer, click their name and choose **Protect**. Protect anyone whose mail should never be touched.
 
 **Want smarter suggestions?** The **AI suggestions** panel can read each sender's recent subject lines and label it (newsletter, shop, receipts, notifications, personal, work) with a one-line summary:
 - **Local model:** uses an AI model running on your own computer, so nothing leaves it. This needs a local model server such as Ollama or llama.cpp.
@@ -135,7 +135,7 @@ The **Organize** tab has three tools:
 - moves the existing emails into the folder;
 - creates a **Gmail filter**, so their future emails go straight into the folder.
 
-People you write to are never moved.
+People you write to are left out of the suggestion (you can still move their mail yourself).
 
 **2. Move mail yourself.** In **Move mail**, choose what to move (some senders, a whole domain, or any Gmail search) and where to:
 
@@ -175,7 +175,7 @@ No. gmail-cleaner runs on your computer and talks to Google directly. It stores 
 **Will it delete emails I need?**
 - It can't delete anything permanently.
 - Trash keeps emails for 30 days.
-- Starred emails are never touched, and important ones, people you've written to and protected senders are skipped by default.
+- Starred emails are never touched, and important ones and protected senders are skipped by default.
 - Every change is previewed and can be undone.
 
 **Does it keep running in the background?**

@@ -79,7 +79,8 @@ def test_actions_preview_and_confirmation(run):
     assert code == 1 and "already undone" in err
 
 
-def test_guardrails_show_in_the_plan(run):
+def test_guardrails_show_in_the_plan(run, monkeypatch):
+    monkeypatch.setenv("GMAIL_CLEANER_PROTECT_PEOPLE", "1")  # the preference (off by default) under test
     code, out, _ = run("trash", "alex.morgan@gmail.com", "--dry-run")
     assert "refused alex.morgan@gmail.com: you have written to this address" in out and "Nothing to do" in out
     code, out, _ = run("archive", "statements@securebank.com", "--dry-run")

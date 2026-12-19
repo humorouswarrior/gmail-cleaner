@@ -224,7 +224,8 @@ def test_ids_match_run(env):  # noqa: F811
         assert set(got) == {x["id"] for x in all_rows(store, spec)}
 
 
-def test_ids_feed_a_plan_with_the_usual_guardrails(env):  # noqa: F811
+def test_ids_feed_a_plan_with_the_usual_guardrails(env, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("GMAIL_CLEANER_PROTECT_PEOPLE", "1")  # the preference (off by default) under test
     mb, g, store = env
     spec = {"from": "alex.morgan@gmail.com"}
     ids = filters.ids(store, ME, spec)
