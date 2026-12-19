@@ -1,0 +1,56 @@
+# Gmail Cleaner, hosted, next to the other demos on the same VM: it joins the Cred demo's network, whose Caddy serves
+# it over HTTPS from the site file deploy.sh writes to /srv/caddy-sites. deploy.sh writes .env (SITE_BASE,
+# ALLOWED_EMAILS) and the three secret files (owned by uid 10001, mode 400).
+#
+# The cloud model is the default HERE only, because this 1 GB VM can't run a local model. The app's own default,
+# on your computer, stays the local model.
+name: gmail-cleaner
+
+services:
+  gmail:
+    image: gmail-cleaner-hosted:deploy
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs: ["/tmp:size=32m,uid=10001,mode=700"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 300m
+    secrets: [cloud_key, google_client, token_key]
+    environment:
+      GMAIL_CLEANER_HOSTED: "1"
+      GMAIL_CLEANER_HOSTS: gmail.${SITE_BASE:?set SITE_BASE}
+      GMAIL_CLEANER_PUBLIC_URL: https://gmail.${SITE_BASE:?set SITE_BASE}
+      GMAIL_CLEANER_ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}      # empty: demo only (real sign-in stays off)
+      GMAIL_CLEANER_GOOGLE_CLIENT: /run/secrets/google_client
+      GMAIL_CLEANER_TOKEN_KEY: /run/secrets/token_key
+      GMAIL_CLEANER_HOSTED_DATA: /data
+      GMAIL_CLEANER_CONFIG: /data/config
+      GMAIL_CLEANER_DATA: /data/cache
+      GMAIL_CLEANER_MAX_SANDBOXES: "20"                      # about 6 MB each
+      GMAIL_CLEANER_AI_PER_SESSION_DAY: "40"
+      GMAIL_CLEANER_AI_PER_USER_DAY: "200"
+      GMAIL_CLEANER_AI_GLOBAL_DAY: "400"                     # the free tier is shared with the other demos
+      LLM_DEFAULT_BACKEND: cloud
+      LLM_CLOUD_PROVIDER: groq
+      LLM_CLOUD_MODEL: ${GMAIL_MODEL:-openai/gpt-oss-20b}
+      LLM_CLOUD_KEY_FILE: /run/secrets/cloud_key
+    volumes: ["gmail:/data"]
+    networks: {cred: {aliases: [gmail-cleaner]}}
+
+secrets:
+  cloud_key:
+    file: ./cloud_key
+  google_client:
+    file: ./google_client        # the Web OAuth client's JSON, or {} (then only the demo runs)
+  token_key:
+    file: ./token_key            # Fernet key for the refresh tokens; made once on the VM, never leaves it
+
+volumes:
+  gmail:
+
+networks:
+  cred:
+    external: true
+    name: vm_default             # the Cred demo's network, where its Caddy runs

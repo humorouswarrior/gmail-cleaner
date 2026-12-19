@@ -16,6 +16,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,hosted]"
       - run: ruff check gmail_cleaner tests && ruff format --check gmail_cleaner tests
       - run: pytest -q   # everything runs against the built-in fake Gmail: no Google account, no network

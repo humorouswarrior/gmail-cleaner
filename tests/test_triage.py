@@ -25,7 +25,7 @@ def test_options(env):  # noqa: F811
     _, _, store = env
     q = {e["sender"]: e for e in triage.queue(store, fake.ME, {}, limit=50)}
     keys = [o["key"] for o in q["deals@megastore.com"]["options"]]
-    assert keys == ["k", "a", "u", "m", "t"]  # MegaStore has an unsubscribe link
+    assert keys == ["k", "a", "u", "m", "n", "t"]  # MegaStore has an unsubscribe link; n = new folder
     gh = {o["key"]: o for o in q["notifications@github.com"]["options"]}
     assert "u" not in gh  # no unsubscribe link: no unsubscribe option
     assert gh["a"]["action"] == {"kind": "archive", "target": {"senders": ["notifications@github.com"]}}

@@ -28,7 +28,12 @@ KINDS = {
     "trash": "move to Trash (recoverable for 30 days)",
     "label": "add a label",
     "move": "move to a folder (from the inbox, another folder, or all mail)",
+    "unread": "mark as unread",
+    "star": "add a star",
+    "unstar": "remove the star",
 }
+# harmless changes (nothing leaves a folder or the inbox): they apply to starred and important mail too
+GENTLE = ("label", "unread", "star", "unstar")
 DAY = 86400
 
 
@@ -167,6 +172,12 @@ def plan(
         where += _source_where(kind, source)
         if kind == "read":
             where += " AND labels LIKE '% UNREAD %'"
+        elif kind == "unread":
+            where += " AND labels NOT LIKE '% UNREAD %'"
+        elif kind == "star":
+            where += " AND labels NOT LIKE '% STARRED %'"
+        elif kind == "unstar":
+            where += " AND labels LIKE '% STARRED %'"
         with store.db() as c:
             rows = c.execute(f"SELECT id, labels FROM messages WHERE from_addr=? {where}", (sender, *args)).fetchall()
         _keep_safe(p, rows, kind, include=inc)
@@ -179,9 +190,9 @@ def _keep_safe(p: Plan, rows, kind: str, include_important: bool = False, includ
     inc = includes(include, include_important)
     for r in rows:
         labels = r["labels"]
-        if kind != "label" and f" {STARRED} " in labels and "starred" not in inc:
+        if kind not in GENTLE and f" {STARRED} " in labels and "starred" not in inc:
             p.skip("starred", r["id"])
-        elif kind != "label" and f" {IMPORTANT} " in labels and "important" not in inc:
+        elif kind not in GENTLE and f" {IMPORTANT} " in labels and "important" not in inc:
             p.skip("important", r["id"])
         else:
             p.ids.append(r["id"])
@@ -197,6 +208,10 @@ def _screen(p: Plan, rows, kind: str, source: str, inc: set[str], store: Store) 
         if kind == "read" and " UNREAD " not in r["labels"]:
             continue
         if kind == "archive" and " INBOX " not in r["labels"]:
+            continue
+        if (kind == "unread" and " UNREAD " in r["labels"]) or (kind == "star" and " STARRED " in r["labels"]):
+            continue
+        if kind == "unstar" and " STARRED " not in r["labels"]:
             continue
         if kind == "move" and source != ALL_MAIL and f" {source} " not in r["labels"]:
             continue
@@ -316,6 +331,18 @@ def apply(g: Gmail, store: Store, p: Plan) -> dict:
         g.batch_modify(p.ids, remove=[UNREAD])
         store.set_labels(p.ids, remove=[UNREAD])
         undo = {"add": [UNREAD]}
+    elif p.kind == "unread":
+        g.batch_modify(p.ids, add=[UNREAD])
+        store.set_labels(p.ids, add=[UNREAD])
+        undo = {"remove": [UNREAD]}
+    elif p.kind == "star":
+        g.batch_modify(p.ids, add=[STARRED])
+        store.set_labels(p.ids, add=[STARRED])
+        undo = {"remove": [STARRED]}
+    elif p.kind == "unstar":
+        g.batch_modify(p.ids, remove=[STARRED])
+        store.set_labels(p.ids, remove=[STARRED])
+        undo = {"add": [STARRED]}
     elif p.kind == "label":
         lid = g.ensure_label(p.label)
         g.batch_modify(p.ids, add=[lid])
@@ -422,8 +449,10 @@ def public_url(url: str) -> bool:
     return bool(infos) and all(ipaddress.ip_address(i[4][0].split("%")[0]).is_global for i in infos)
 
 
-def unsubscribe(store: Store, sender: str) -> dict:
-    """RFC 8058 one-click unsubscribe when the sender supports it; otherwise the link or address to use."""
+def unsubscribe(store: Store, sender: str, allow_http=None) -> dict:
+    """RFC 8058 one-click unsubscribe when the sender supports it; otherwise the link or address to use.
+    allow_http (url -> bool), when given, decides which non-public or plain-http links may be used (the hosted
+    demo allows only its own fake server); without it the GMAIL_CLEANER_ALLOW_HTTP_UNSUBSCRIBE test/demo switch does."""
     with store.db() as c:
         r = c.execute(
             "SELECT unsub_url, unsub_mailto, one_click FROM messages WHERE from_addr=? AND (unsub_url IS NOT NULL OR "
@@ -433,8 +462,11 @@ def unsubscribe(store: Store, sender: str) -> dict:
     if not r:
         raise ActionError(f"{sender} doesn't offer an unsubscribe link")
     url, mailto, one_click = r["unsub_url"], r["unsub_mailto"], r["one_click"]
-    allow_http = os.environ.get("GMAIL_CLEANER_ALLOW_HTTP_UNSUBSCRIBE") == "1"  # tests and demo only
-    if url and one_click and ((url.startswith("https://") and public_url(url)) or allow_http):
+    if allow_http is not None:
+        allowed = bool(url) and bool(allow_http(url))
+    else:
+        allowed = os.environ.get("GMAIL_CLEANER_ALLOW_HTTP_UNSUBSCRIBE") == "1"  # tests and demo only
+    if url and one_click and ((url.startswith("https://") and public_url(url)) or allowed):
         try:
             resp = requests.post(url, data={"List-Unsubscribe": "One-Click"}, timeout=15, allow_redirects=False)
             ok = resp.status_code < 400
@@ -443,7 +475,7 @@ def unsubscribe(store: Store, sender: str) -> dict:
         detail = f"one-click unsubscribe from {sender}: " + ("done" if ok else f"failed ({resp})")
         store.log_action("unsubscribe", sender, detail, [], None)
         return {"method": "one-click", "ok": ok, "description": detail, "url": None if ok else url}
-    if url and not url.startswith("https://") and not allow_http:
+    if url and not url.startswith("https://") and not allowed:
         url = None  # never send someone to an unencrypted unsubscribe page
     # no one-click: the user opens the page, or sends the email, themselves
     store.log_action("unsubscribe", sender, f"unsubscribe link shown for {sender}", [], None)

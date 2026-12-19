@@ -131,7 +131,7 @@
 
       <!-- TRIAGE -->
       <section id="tab-triage" class="tab hidden">
-        <div class="page-head"><div><h1>Triage</h1><p>Your biggest inbox senders, one at a time. Decide with a key: <kbd>K</kbd> keep, <kbd>A</kbd> archive, <kbd>U</kbd> unsubscribe, <kbd>M</kbd> move, <kbd>T</kbd> trash, <kbd>S</kbd> skip.</p></div>
+        <div class="page-head"><div><h1>Triage</h1><p>Your biggest inbox senders, one at a time. Decide with a key: <kbd>K</kbd> keep, <kbd>A</kbd> archive, <kbd>U</kbd> unsubscribe, <kbd>M</kbd> move, <kbd>N</kbd> new folder, <kbd>T</kbd> trash, <kbd>S</kbd> skip.</p></div>
           <div class="page-actions"><button id="tg-undo" class="btn" disabled><svg class="i"><use href="#i-undo"/></svg>Undo last</button><button id="tg-reset" class="btn ghost">Start over</button></div></div>
         <div class="tg-progress"><span id="tg-count" class="muted small"></span><span class="tg-track"><i id="tg-bar"></i></span></div>
         <div id="tg-card" class="tg-wrap"></div>
@@ -408,8 +408,8 @@
         <label>Model <select id="ai-l-model"><option value="">Whatever the server has loaded</option></select></label>
         <div class="row"><button type="button" class="btn sm" id="ai-l-test">Test</button><span id="ai-l-res" class="small muted" role="status"></span></div>
       </fieldset>
-      <fieldset class="ai-box">
-        <legend>Cloud model</legend>
+      <fieldset class="ai-box" id="ai-cloud-box">
+        <legend>Cloud model <span class="muted small">optional</span></legend>
         <label>Provider <select id="ai-c-provider"></select></label>
         <label>URL <input id="ai-c-url" placeholder="https://…/v1"></label>
         <label>Model <input id="ai-c-model" placeholder="model name"></label>
@@ -417,7 +417,8 @@
         <div class="row"><button type="button" class="btn sm" id="ai-c-test">Test</button><span id="ai-c-res" class="small muted" role="status"></span></div>
       </fieldset>
     </div>
-    <div class="ai-default"><span>Use by default</span><div class="seg" id="ai-default" role="radiogroup" aria-label="Default backend"><button type="button" data-b="local">Local</button><button type="button" data-b="cloud">Cloud</button></div></div>
+    <div class="ai-default"><span>Use by default</span><div class="seg" id="ai-default" role="radiogroup" aria-label="Default backend"><button type="button" role="radio" data-b="local">Local</button><button type="button" role="radio" data-b="cloud">Cloud</button></div>
+      <span id="ai-default-note" class="small muted" role="status"></span></div>
     <p class="note"><svg class="i"><use href="#i-shield"/></svg><span>Local keeps everything on this machine. Cloud sends sender names and addresses, a few subject lines and Gmail's short previews to the provider; never full emails or attachments. The key is stored on this machine (readable only by you) and never shown again.</span></p>
     <div class="dlg-actions"><button value="cancel" class="btn ghost" id="ai-cancel" formnovalidate>Close</button><button type="button" class="btn primary" id="ai-save">Save</button></div>
   </form>
@@ -429,6 +430,14 @@
     <svg class="i"><use href="#i-folder"/></svg><h3 id="fp-title"></h3></div>
     <button id="fp-close" class="icon-btn" type="button" aria-label="Close" title="Close (Esc)"><svg class="i"><use href="#i-x"/></svg></button></div>
   <div id="fp-body" class="fp-body"></div>
+</dialog>
+
+<!-- a quick win's details: totals, its senders (with unsubscribe links), the newest emails, what's left alone -->
+<dialog id="wd-dlg" class="drawer wide-drawer" aria-labelledby="wd-title">
+  <div class="fp-head"><div class="fp-title-wrap"><svg class="i"><use href="#i-spark"/></svg><h3 id="wd-title"></h3></div>
+    <button id="wd-close" class="icon-btn" type="button" aria-label="Close" title="Close (Esc)"><svg class="i"><use href="#i-x"/></svg></button></div>
+  <div id="wd-body" class="fp-body"></div>
+  <div id="wd-foot" class="wd-foot"></div>
 </dialog>
 
 <!-- the command bar: plain English in, a preview or a rule out -->

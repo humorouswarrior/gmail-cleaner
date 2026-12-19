@@ -50,6 +50,7 @@ SECURITY_HEADERS = (
 )
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 PLAN_TTL = 15 * 60
+MAX_COMMAND = 1000  # characters in a plain-English command
 WORKERS = 4  # jobs running at once (more wait their turn, shown as queued)
 FINISHED_SHOWN = 120  # seconds a finished job stays in /api/jobs
 COUNT = re.compile(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)")
@@ -183,6 +184,7 @@ class App:
         self.lock = threading.Lock()  # guards self.jobs and the claimed keys
         self.pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="gc-job")
         self.rule_sugg: dict[str, dict] = {}  # the suggested rules last shown, by id (one-click set-up finds them here)
+        self.cmds: dict[str, tuple[float, dict]] = {}  # plain-English commands as parsed here: only these can be run
 
     @property
     def g(self):
@@ -345,7 +347,9 @@ class App:
 
 
 class Handler(BaseHTTPRequestHandler):
-    app: App  # set by make_server
+    app: App | None = None  # set by make_server (one app; in hosted mode each session has its own)
+    hosted = None  # hosted.Hosted in hosted mode (sessions, sign-in, limits); None on your own computer
+    _cookies: list[str] = []
     server_version = f"gmail-cleaner/{__version__}"
 
     def log_message(self, fmt, *args):
@@ -354,7 +358,23 @@ class Handler(BaseHTTPRequestHandler):
     def end_headers(self):
         for k, v in SECURITY_HEADERS:
             self.send_header(k, v)
+        if self.hosted is not None:
+            from .hosted import HSTS
+
+            self.send_header(*HSTS)
+            for c in self._cookies:
+                self.send_header("Set-Cookie", c)
+            self._cookies = []  # once per response
         super().end_headers()
+
+    def _send(self, code: int, headers: list[tuple[str, str]], body: bytes):
+        """A response hosted mode made itself (a redirect, a sign-in page, a refusal)."""
+        self.send_response(code)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _json(self, obj, code=200):
         data = json.dumps(obj, default=str).encode()
@@ -381,7 +401,12 @@ class Handler(BaseHTTPRequestHandler):
         return host in LOCAL_HOSTS
 
     def _body(self) -> dict:
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError as e:
+            raise ApiError(400, "bad Content-Length") from e
+        if n < 0:
+            raise ApiError(400, "bad Content-Length")
         if n > 1_000_000:
             raise ApiError(413, "request too large")
         try:
@@ -392,14 +417,14 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "expected a JSON object")
         return b
 
-    def _static(self, path: str):
+    def _static(self, path: str, token: str | None = None):
         name = "index.html" if path in ("/", "/index.html") else path.removeprefix("/static/")
         if "/" in name or name.startswith(".") or not os.path.isfile(os.path.join(STATIC, name)):
             return self._json({"error": "not found"}, 404)
         with open(os.path.join(STATIC, name), "rb") as f:
             data = f.read()
         if name == "index.html":
-            data = data.replace(b"__GC_TOKEN__", self.app.token.encode())
+            data = data.replace(b"__GC_TOKEN__", (token if token is not None else self.app.token).encode())
         self.send_response(200)
         self.send_header("Content-Type", TYPES.get(os.path.splitext(name)[1], "application/octet-stream"))
         self.send_header("Content-Length", str(len(data)))
@@ -417,17 +442,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self, method: str):
         u = urlsplit(self.path)
+        self._cookies = []
+        app = self.app
         try:
-            if not self._host_ok():
-                raise ApiError(403, "forbidden host")
-            if not u.path.startswith("/api/"):
-                if method == "GET":
-                    return self._static(u.path)
-                raise ApiError(404, "not found")
-            token = self.headers.get("X-GC-Token") or ""
-            if not secrets.compare_digest(token, self.app.token):
-                raise ApiError(403, "missing or wrong token (reload the page)")
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            if self.hosted is not None:  # the Host check, session cookie, CSRF token, limits and sign-in: all in prepare()
+                pre = self.hosted.prepare(method, u.path, q, self.headers, self.client_address[0])
+                self._cookies = list(pre.cookies)
+                if pre.response is not None:
+                    return self._send(*pre.response)
+                if not u.path.startswith("/api/"):
+                    if method == "GET":
+                        return self._static(u.path, token=pre.csrf)
+                    raise ApiError(404, "not found")
+                app = pre.app
+                app.hosted, app.hosted_session = self.hosted, pre.session
+            else:
+                if not self._host_ok():
+                    raise ApiError(403, "forbidden host")
+                if not u.path.startswith("/api/"):
+                    if method == "GET":
+                        return self._static(u.path)
+                    raise ApiError(404, "not found")
+                token = self.headers.get("X-GC-Token") or ""
+                if not secrets.compare_digest(token, self.app.token):
+                    raise ApiError(403, "missing or wrong token (reload the page)")
             body = self._body() if method == "POST" else {}
             path = u.path[5:]
             fn = ROUTES.get((method, path))
@@ -435,7 +474,7 @@ class Handler(BaseHTTPRequestHandler):
                 fn, q["id"] = api_history_detail, path.split("/")[1]
             if not fn:
                 raise ApiError(404, "not found")
-            out = fn(self.app, q, body)
+            out = fn(app, q, body)
             if isinstance(out, Raw):
                 return self._raw(out)
             return self._json(out)
@@ -450,6 +489,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # an engine's own error (NLError, …) is the request's fault; anything else is ours
             if type(e).__module__.startswith("gmail_cleaner.") and type(e).__name__.endswith("Error"):
                 return self._json({"error": str(e)}, 400)
+            if self.hosted is not None:  # a reference for the logs, never a stack trace or message
+                return self._json(self.hosted.error_body(e), 500)
             traceback.print_exc()
             self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -475,6 +516,7 @@ def api_status(app: App, q, b):
         "last_sync": int(acc.store.get_meta("last_sync") or 0) or None,
         "job": app.current.as_dict() if app.current else None,
         "ai": {"local": llm.available("local"), "cloud": llm.available("cloud")},
+        **(app.hosted.status(app.hosted_session) if getattr(app, "hosted", None) else {}),
     }
 
 
@@ -702,9 +744,14 @@ def api_history_detail(app: App, q, b):
     return d
 
 
+def _unsub(app: App, sender: str) -> dict:
+    """actions.unsubscribe, with the hosted demo's rule for plain-http links (only its own fake server's)."""
+    return actions.unsubscribe(app.store, sender, allow_http=getattr(app, "unsub_http_ok", None))
+
+
 def api_unsubscribe(app: App, q, b):
     sender = str(b.get("sender", ""))
-    return app.quick(lambda: actions.unsubscribe(app.store, sender), keys=sender_keys([sender]))
+    return app.quick(lambda: _unsub(app, sender), keys=sender_keys([sender]))
 
 
 def api_unsubscribe_many(app: App, q, b):
@@ -717,7 +764,7 @@ def api_unsubscribe_many(app: App, q, b):
         done, failed, manual = 0, 0, []
         for n, s in enumerate(senders, 1):
             try:
-                r = actions.unsubscribe(app.store, s)
+                r = _unsub(app, s)
                 if r["method"] == "one-click" and r["ok"]:
                     done += 1
                 else:
@@ -861,6 +908,9 @@ def api_retention(app: App, q, b):
     return job.as_dict()
 
 
+HOSTED_CLASSIFY_MAX = 60
+
+
 def api_classify(app: App, q, b):
     backend = str(b.get("backend", "local"))
     if backend == "cloud" and not b.get("confirm_cloud"):
@@ -872,6 +922,8 @@ def api_classify(app: App, q, b):
         rows = [r for r in analyze.senders(app.store, app.acc.me, limit=2000) if r["from_addr"] in wanted]
     if not rows:
         raise ApiError(400, "no senders to classify (sync first?)")
+    if getattr(app, "hosted", None):  # one counted AI request is at most this many senders on the shared free tier
+        rows = rows[:HOSTED_CLASSIFY_MAX]
     n = len(rows)
     job = app.start(
         "classify",
@@ -972,7 +1024,10 @@ def api_view_delete(app: App, q, b):
 
 
 def api_ai_settings(app: App, q, b):
-    return llm.settings()
+    s = llm.settings()
+    if getattr(app, "hosted", None):  # the server's key: not even its last characters
+        s["cloud"] = {**s["cloud"], "key_hint": ""}
+    return s
 
 
 def api_ai_settings_save(app: App, q, b):
@@ -1439,6 +1494,8 @@ def _nl(app: App, b: dict, fn_name: str) -> dict:
     text = str(b.get("text", "")).strip()
     if not text:
         raise ApiError(400, "type what you'd like to do")
+    if len(text) > MAX_COMMAND:
+        raise ApiError(413, f"that's too long: keep it under {MAX_COMMAND} characters")
     backend = b.get("backend") if b.get("backend") in ("local", "cloud", "offline") else None
     try:
         r = getattr(nl, fn_name)(text, app.label_names(), backend=backend, store=app.store, me=app.acc.me)
@@ -1455,6 +1512,8 @@ def api_nl_command(app: App, q, b):
     r = _nl(app, b, "parse_command")
     if r.get("target") and isinstance(r["target"], dict) and r["target"].get("filter") is not None and r["target"]["filter"].get("label"):
         r["target"]["filter"] = app.resolve_spec(r["target"]["filter"])  # folder names → ids, as the Filter page expects
+    r["text"] = str(b.get("text", "")).strip()
+    r["cmd_id"] = _keep_cmd(app, {k: v for k, v in r.items() if k not in ("backend_label", "note")})
     return r
 
 
@@ -1496,7 +1555,7 @@ def api_triage_decide(app: App, q, b):
                 out["result"] = {"forgotten": c.execute("DELETE FROM triage_decisions WHERE sender=?", (sender,)).rowcount}
         return out
     if b.get("run") and decision == "unsubscribe":
-        out["unsubscribe"] = app.quick(lambda: actions.unsubscribe(app.store, sender), keys=sender_keys([sender]))
+        out["unsubscribe"] = app.quick(lambda: _unsub(app, sender), keys=sender_keys([sender]))
     out["result"] = mod.decide(app.store, sender, decision)
     return out
 
@@ -1572,6 +1631,241 @@ def api_undo_today(app: App, q, b):
     return app.start("undo", f"Undo all from today ({len(todo)} step{'' if len(todo) == 1 else 's'})", run, keys=keys, total=total).as_dict()
 
 
+# ---------- details: a quick win's or a sender's whole story (insights.win_detail / sender_detail) ----------
+
+
+def _insight(name: str):
+    fn = getattr(insights, name, None)
+    if not fn:
+        raise ApiError(503, f"this version doesn't have {name} yet")
+    return fn
+
+
+def _full_rows(app: App, msgs: list[dict]) -> list[dict]:
+    """Sample emails with their thread and labels filled in from the cache (for Open in Gmail and the badges)."""
+    need = [m["id"] for m in msgs if m.get("id") and ("thread_id" not in m or "labels" not in m)]
+    if need:
+        with app.store.db() as c:
+            got = {r["id"]: r for r in c.execute(f"SELECT id, thread_id, labels FROM messages WHERE id IN ({','.join('?' * len(need))})", need)}
+        for m in msgs:
+            r = got.get(m.get("id"))
+            if r:
+                m.setdefault("thread_id", r["thread_id"])
+                m.setdefault("labels", r["labels"])
+    return _with_links(app, msgs)
+
+
+def _decorate_sender(app: App, s: dict) -> dict:
+    """Links for one sender of a detail: Open in Gmail, and only safe unsubscribe links (https, mailto)."""
+    addr = s.get("from_addr") or s.get("sender") or s.get("address")
+    if addr:
+        s["from_addr"] = addr
+        s["gmail_url"] = insights.gmail_link(app.acc.me, f"from:{addr}")  # always ours: never a link from the data
+    u = s.get("unsubscribe")
+    if isinstance(u, dict):
+        url, mailto = analyze.safe_unsubscribe(u.get("url"), u.get("mailto"))
+        s["unsubscribe"] = {**u, "url": url, "mailto": mailto} if (url or mailto or u.get("one_click")) else None
+    if isinstance(s.get("samples"), list) and all(isinstance(m, dict) for m in s["samples"]):
+        _full_rows(app, s["samples"])
+    return s
+
+
+def api_win_detail(app: App, q, b):
+    """Everything behind one quick win: totals, every sender (with unsubscribe links), newest emails, what's left alone."""
+    wid = q.get("id", "").strip()
+    if not wid:
+        raise ApiError(400, "which quick win?")
+    try:
+        d = _insight("win_detail")(app.store, app.acc.me, wid, app.label_names())
+    except (KeyError, LookupError, getattr(insights, "InsightError", LookupError)) as e:
+        raise ApiError(404, "that quick win is gone (the mailbox changed); refresh the list") from e
+    if not d:
+        raise ApiError(404, "that quick win is gone (the mailbox changed); refresh the list")
+    for s in d.get("senders") or []:
+        _decorate_sender(app, s)
+    if isinstance(d.get("samples"), list):
+        _full_rows(app, d["samples"])
+    return d
+
+
+def api_sender_detail(app: App, q, b):
+    addr = q.get("addr", "").strip().lower()
+    if not addr:
+        raise ApiError(400, "which sender?")
+    try:
+        d = _insight("sender_detail")(app.store, app.acc.me, addr, app.label_names())
+    except getattr(insights, "InsightError", LookupError) as e:
+        raise ApiError(404, str(e)) from e
+    if not d:
+        raise ApiError(404, f"no mail from {addr} in the cache")
+    _decorate_sender(app, d)
+    d["protected"] = addr in app.store.protected()
+    return d
+
+
+# ---------- triage: a new folder for a sender ----------
+
+
+def api_triage_new_folder(app: App, q, b):
+    """Create a folder, move the sender's inbox mail into it (and file future mail there too, with rule), as a job."""
+    mod = engine("triage")
+    fn = getattr(mod, "move_to_new_folder", None)
+    if not fn:
+        raise ApiError(503, "this version can't make a folder from Triage yet")
+    sender, name = str(b.get("sender", "")).strip().lower(), str(b.get("name", "")).strip().strip("/")
+    if not sender:
+        raise ApiError(400, "which sender?")
+    if not name:
+        raise ApiError(400, "give the new folder a name")
+    also_rule = bool(b.get("rule", True))
+
+    def run(job):
+        return fn(app.g, app.store, sender, name, also_rule=also_rule)  # records the decision "move" itself
+
+    keys = sender_keys([sender]) | ({"rules"} if also_rule else set())
+    return app.start("move", f"Triage: {sender} → new folder {name}", run, keys=keys).as_dict()
+
+
+# ---------- plain-English commands that do things: preview every step, then run them all ----------
+
+FOLDER_KINDS = {"create_folder", "rename_folder", "delete_folder", "merge_folders"}
+BIG_STEP = 500
+
+
+def _keep_cmd(app: App, r: dict) -> str:
+    now = time.time()
+    with app.lock:
+        for k in [k for k, (t, _) in app.cmds.items() if now - t > PLAN_TTL]:
+            app.cmds.pop(k, None)
+        cid = secrets.token_hex(8)
+        app.cmds[cid] = (now, r)
+    return cid
+
+
+def _get_cmd(app: App, b: dict) -> dict:
+    """The command as this server parsed it (by cmd_id): a page can't hand in a command of its own making."""
+    item = app.cmds.get(str(b.get("cmd_id") or ""))
+    if not item or time.time() - item[0] > PLAN_TTL:
+        raise ApiError(410, "that command has expired; type it again")
+    return item[1]
+
+
+def _steps(cmd: dict) -> list[dict]:
+    return [s for s in cmd.get("steps") or [] if isinstance(s, dict)] if cmd.get("kind") == "plan" else [cmd]
+
+
+def _cmd_keys(app: App, cmd: dict) -> set[str]:
+    """What a command touches, so it doesn't run over a job working on the same senders or folders."""
+    keys: set[str] = set()
+    for s in _steps(cmd):
+        t = s.get("target") if isinstance(s.get("target"), dict) else {}
+        keys |= sender_keys(t.get("senders") or s.get("senders") or [])
+        if t.get("domain"):
+            keys |= sender_keys(actions.senders_in_domain(app.store, str(t["domain"]))) | {"d:" + str(t["domain"]).lower()}
+        if t.get("query"):
+            keys.add("q:" + str(t["query"]))
+        if s.get("kind") in FOLDER_KINDS:
+            keys.add("folders")
+        if s.get("rule") or s.get("kind") in ("rule", "retention"):
+            keys.add("rules")
+    return keys or {"nl"}
+
+
+def _unsub_links(app: App, senders: list[str]) -> list[dict]:
+    """Each sender's unsubscribe link (only https or mailto): shown for the user to click, never sent on their behalf."""
+    out = []
+    with app.store.db() as c:
+        for s in senders[:50]:
+            r = c.execute(
+                "SELECT unsub_url, unsub_mailto, one_click FROM messages WHERE from_addr=? AND (unsub_url IS NOT NULL OR "
+                "unsub_mailto IS NOT NULL) ORDER BY date DESC LIMIT 1",
+                (str(s).lower(),),
+            ).fetchone()
+            url, mailto = analyze.safe_unsubscribe(r["unsub_url"], r["unsub_mailto"]) if r else (None, None)
+            out.append({"sender": s, "url": url, "mailto": mailto, "one_click": bool(r and r["one_click"])})
+    return out
+
+
+def api_nl_preview(app: App, q, b):
+    """Every step of a parsed command with its numbers (emails, size, a few subjects, what's left alone); nothing changes.
+    nl.preview re-checks the command against the mailbox; only the command this server parsed (by id) is previewed."""
+    nl = engine("nl")
+    fn = getattr(nl, "preview", None)
+    if not fn:
+        raise ApiError(503, "this version can only preview single actions")
+    cmd = _get_cmd(app, b)
+    try:
+        out = fn(app.g, app.store, app.acc.me, {k: v for k, v in cmd.items() if not k.startswith("_")}, app.label_names()) or []
+    except nl.NLError as e:
+        raise ApiError(422, str(e)) from e
+    pv = out if isinstance(out, dict) else {"steps": out}
+    steps = [st for st in pv.get("steps") or [] if isinstance(st, dict)]
+    raw = _steps(cmd)
+    for i, st in enumerate(steps):
+        if isinstance(st.get("samples"), list) and all(isinstance(m, dict) for m in st["samples"]):
+            _full_rows(app, st["samples"])
+        if st.get("kind") == "unsubscribe":
+            links = st.get("links") or st.get("unsubscribe")
+            if not isinstance(links, list):
+                src = raw[i] if i < len(raw) else {}
+                t = src.get("target") if isinstance(src.get("target"), dict) else {}
+                who = st.get("senders") or t.get("senders") or []
+                if t.get("domain") and not who:
+                    who = actions.senders_in_domain(app.store, str(t["domain"]))
+                links = _unsub_links(app, [str(w) for w in who])
+            st["links"] = [_safe_link(x) for x in links if isinstance(x, dict)]
+        st["danger"] = st.get("kind") in ("delete_folder", "trash") or int(st.get("count") or 0) >= BIG_STEP
+    total = pv.get("total")
+    total = int(total.get("count") or 0) if isinstance(total, dict) else int(total or sum(int(st.get("count") or 0) for st in steps))
+    over_cap = bool(pv.get("over_cap"))
+    with app.lock:
+        cid = str(b.get("cmd_id"))
+        if cid in app.cmds:
+            t, c = app.cmds[cid]
+            app.cmds[cid] = (t, {**c, "_previewed": total, "_over_cap": over_cap})
+    return {"steps": steps, "total": total, "danger": over_cap or any(st["danger"] for st in steps), "over_cap": over_cap, "cap": pv.get("cap")}
+
+
+def _safe_link(x: dict) -> dict:
+    url, mailto = analyze.safe_unsubscribe(x.get("url"), x.get("mailto"))
+    return {"sender": str(x.get("sender") or ""), "url": url, "mailto": mailto, "one_click": bool(x.get("one_click"))}
+
+
+def api_nl_execute(app: App, q, b):
+    """Run a previewed command, every step, as one job; the result lists each step and the ids to undo it.
+    A command over the engine's cap runs only with big: true (the page's "Yes, do it" after a red confirm)."""
+    nl = engine("nl")
+    fn = getattr(nl, "execute", None)
+    if not fn:
+        raise ApiError(503, "this version can't run commands yet")
+    cmd = _get_cmd(app, b)
+    if "_previewed" not in cmd:
+        raise ApiError(400, "preview the command first")
+    if cmd.get("_over_cap") and not b.get("big"):
+        raise ApiError(400, "that's a big change: confirm it in the preview first")
+    total = cmd.get("_previewed") or None
+    cmd = {k: v for k, v in cmd.items() if not k.startswith("_")}
+    labels = app.label_names()
+    text = str(cmd.get("text") or cmd.get("explanation") or "command")[:80]
+    cid = str(b.get("cmd_id"))
+    with app.lock:  # single use: a double click can't run it twice
+        if cid not in app.cmds:
+            raise ApiError(410, "that command has expired; type it again")
+        app.cmds.pop(cid, None)
+    kw = {"confirm": True}
+    if b.get("big") and "confirm_big" in inspect.signature(fn).parameters:
+        kw["confirm_big"] = True
+
+    def run(job):
+        r = fn(app.g, app.store, app.acc.me, cmd, labels, **kw) or {}
+        for x in r.get("results") or []:
+            if isinstance(x.get("unsubscribe"), list):
+                x["unsubscribe"] = [_safe_link(u) for u in x["unsubscribe"] if isinstance(u, dict)]
+        return r
+
+    return app.start("nl", f"Do: {text}", run, keys=_cmd_keys(app, cmd), total=total).as_dict()
+
+
 ROUTES = {
     ("GET", "suggestions/rules"): api_rule_suggestions,
     ("POST", "suggestions/rules/apply"): api_rule_suggestion_apply,
@@ -1583,6 +1877,11 @@ ROUTES = {
     ("GET", "folders/panel"): api_folder_panel,
     ("POST", "nl/command"): api_nl_command,
     ("POST", "nl/filter"): api_nl_filter,
+    ("POST", "nl/preview"): api_nl_preview,
+    ("POST", "nl/execute"): api_nl_execute,
+    ("GET", "wins/detail"): api_win_detail,
+    ("GET", "senders/detail"): api_sender_detail,
+    ("POST", "triage/new_folder"): api_triage_new_folder,
     ("GET", "triage/queue"): api_triage_queue,
     ("POST", "triage/decide"): api_triage_decide,
     ("POST", "triage/reset"): api_triage_reset,
@@ -1649,12 +1948,18 @@ ROUTES = {
 }
 
 
-def make_server(account: Account, port: int = 0) -> tuple[ThreadingHTTPServer, str]:
-    handler = type("BoundHandler", (Handler,), {"app": App(account)})
-    srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
+def make_server(account: Account | None, port: int = 0, host: str = "127.0.0.1", hosted=None) -> tuple[ThreadingHTTPServer, str]:
+    """The local app (one account, bound to 127.0.0.1), or with `hosted` the hosted app: an App per session."""
+    if hosted is None:
+        if host != "127.0.0.1":
+            raise ValueError("only hosted mode listens beyond 127.0.0.1")
+        handler = type("BoundHandler", (Handler,), {"app": App(account)})
+    else:
+        handler = type("HostedHandler", (Handler,), {"app": None, "hosted": hosted})
+    srv = ThreadingHTTPServer((host, port), handler)
     srv.daemon_threads = True
     srv.app = handler.app
-    return srv, f"http://127.0.0.1:{srv.server_address[1]}/"
+    return srv, f"http://{host}:{srv.server_address[1]}/"
 
 
 def serve(account: Account, port: int = 8770, open_browser: bool = True) -> None:

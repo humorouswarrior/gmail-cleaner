@@ -2,7 +2,7 @@
 
 A step-by-step walkthrough for your first clean-up, in the web app. No prior experience needed. It takes about 20 minutes, most of it the one-time Gmail connection.
 
-Once you know your way around, [How to use it](HOW-TO-USE.md) is the full reference, and covers the command line too.
+Once you know your way around, [Start and use](START-AND-USE.md) tours every page (and covers the hosted site and the public demo), and [How to use it](HOW-TO-USE.md) is the full reference, including the command line.
 
 **What you'll do:**
 
@@ -63,7 +63,7 @@ gmail-cleaner serve     # opens the app on your real mailbox
 
 When you sign in, Google says **"Google hasn't verified this app"**. That's expected for an app you made yourself: click **Continue**.
 
-In the app, click **Sync** (top right). The first sync reads the *headers* of every email (who it's from, the subject, the date, the size), never the contents. Google limits how fast this may go, so it reads about 4 emails a second: roughly 45 minutes for 10,000 emails. It shows its progress, and you can stop and restart it: emails already read are kept. Later syncs only pick up what changed and take seconds.
+In the app, press **Sync now** in the sidebar. The first sync reads the *headers* of every email (who it's from, the subject, the date, the size), never the contents. Google limits how fast this may go, so it reads about 4 emails a second: roughly 45 minutes for 10,000 emails. It shows its progress, and you can stop and restart it: emails already read are kept. Later syncs only pick up what changed and take seconds.
 
 ## Step 4: Take the quick wins
 
@@ -80,6 +80,8 @@ The **Quick wins** tab lists the biggest clean-ups in your mailbox, largest firs
 | **Archive read emails older than 6 months** | Clears the inbox of things you've already dealt with |
 | **Review large old emails** | Opens the list of the biggest emails for you to check one by one: attachments may be photos you want, so this is never done in bulk |
 
+Click **Details** on one to see, before doing anything, every sender it involves: how many emails, how many you opened, size, first and last dates, the folders they're in, and their **Unsubscribe** link. Untick any sender you want to leave out.
+
 Click **Review** on one. A preview opens:
 
 ![The preview: what will change, and what's skipped and why](screenshot-preview.png)
@@ -89,9 +91,13 @@ It says exactly how many emails will change, which senders they're from, and wha
 - emails Gmail marked important;
 - anything from senders you protect.
 
+Each skipped group has an **Include these too** switch, if you do want it included.
+
 Nothing happens until you click **Apply** (or **Move to Trash**). Afterwards, a message appears with an **Undo** button.
 
 Below the quick wins, **Storage** shows where your space goes: by year, by Gmail category (Promotions, Social, Updates, Primary) and by the companies that send you the most.
+
+**Prefer one at a time?** The **Triage** page shows your biggest inbox senders one card at a time, with a suggestion for each. Press a key: **K** keep, **A** archive, **U** unsubscribe, **M** move to the suggested folder, **N** create a new folder and move them there, **T** trash, **S** skip.
 
 ## Step 5: Look through your senders
 
@@ -113,13 +119,13 @@ Useful things to try:
 - Click **Open in Gmail** on any row to look at that sender's emails in Gmail before deciding.
 - Tick several senders to act on them all at once.
 
-The buttons on each row: **Archive** (out of the inbox, kept in All Mail), **Move** (into a folder, see the next step), **Unsubscribe**, and **Trash**.
+The buttons on each row: **Archive** (out of the inbox, kept in All Mail), **Move** (into a folder, see the next step), **Unsubscribe**, and **Trash**. Many rows also have a **Suggested: …** button that does the suggested thing in one click (after the usual preview).
 
 If there's a sender you never want touched, a family member or your employer, click their name and choose **Protect**. Protect anyone whose mail should never be touched.
 
 **Want smarter suggestions?** The **AI suggestions** panel can read each sender's recent subject lines and label it (newsletter, shop, receipts, notifications, personal, work) with a one-line summary:
-- **Local model:** uses an AI model running on your own computer, so nothing leaves it. This needs a local model server such as Ollama or llama.cpp.
-- **Cloud:** faster, but sends subject lines and previews to the provider. The app asks before sending anything.
+- **Local model** (the default): uses an AI model running on your own computer, so nothing leaves it. This needs a local model server such as Ollama or llama.cpp.
+- **Cloud:** faster, but sends subject lines and previews to the provider. Set it up in **AI settings** (choose **Cloud**, paste the API key, **Test**, **Save**). The app asks before sending anything.
 
 AI is optional: everything works without it.
 
@@ -127,7 +133,7 @@ AI is optional: everything works without it.
 
 In Gmail, a **folder is a label**, and folders can be nested: `Shopping/Amazon` sits inside `Shopping`.
 
-The **Organize** tab has three tools:
+The **Organize** and **Folders** pages have three tools:
 
 ![Organize: folders, moving mail, and a suggested structure](screenshot-organize.png)
 
@@ -145,7 +151,7 @@ People you write to are left out of the suggestion (you can still move their mai
 | **Another folder** | out of that folder, into the new one |
 | **All mail** | wherever it is now, it ends up in exactly this folder |
 
-**3. Tidy the folders.** In **Folders**, see every folder with how many emails it holds. You can create, rename (sub-folders follow), merge two folders into one, or delete a folder. Deleting a folder never deletes its emails; they just lose that label.
+**3. Tidy the folders.** The **Folders** page shows every folder with how many emails it holds. You can create, rename (sub-folders follow), merge two folders into one, or delete a folder. Deleting a folder never deletes its emails; they just lose that label. Click a folder to open its panel: its numbers, top senders, age breakdown, and one-click suggestions such as splitting it into sub-folders or cleaning up old mail.
 
 ## Step 7: Keep it tidy automatically
 
@@ -153,7 +159,9 @@ People you write to are left out of the suggestion (you can still move their mai
 
 A rule can also **clean up its folder over time**: for example, *trash GitHub notifications after 90 days* or *archive receipts after 30 days*. Click **Preview clean-up** to see what that would do now, then run it.
 
-To do this every day automatically, add one line to your scheduler (`crontab -e` on Linux or macOS):
+**Suggested rules**, at the top of the Rules page, are rules worked out from how you already handle your mail: senders you always file, senders you never open, notifications, receipts. Each says why and how many emails it affects; **Set up** creates it in one click.
+
+To run the clean-up every day automatically, open **Keep it tidy** in the sidebar and turn it on (Linux; it installs a small background timer for your user, and is off until you turn it on). Elsewhere, add one line to your scheduler (`crontab -e` on macOS):
 
 ```
 0 7 * * *  gmail-cleaner sync && gmail-cleaner retention
@@ -163,7 +171,7 @@ To do this every day automatically, add one line to your scheduler (`crontab -e`
 
 ## If you change your mind
 
-Open the **History** tab: every change is listed, newest first. Click **Undo** to reverse one: archived emails return to the inbox, trashed ones come back from Trash, and moved ones go back exactly where they were. Three things can't be undone, and the app warns you before each: unsubscribing, merging folders and deleting folders.
+Open the **History** tab: every change is listed, newest first. Click **Undo** to reverse one: archived emails return to the inbox, trashed ones come back from Trash, and moved ones go back exactly where they were. **Undo all from today** reverses everything done today. Three things can't be undone, and the app warns you before each: unsubscribing, merging folders and deleting folders.
 
 You can also always fix things in Gmail itself: Trash keeps emails for 30 days, and labels can be changed there as usual.
 
@@ -179,12 +187,16 @@ No. gmail-cleaner runs on your computer and talks to Google directly. It stores 
 - Every change is previewed and can be undone.
 
 **Does it keep running in the background?**
-No. It runs while the app is open. The **rules** you create keep working anyway, because they become Gmail filters inside Gmail itself.
+Only if you turn on **Keep it tidy**. Otherwise it runs while the app is open. The **rules** you create keep working anyway, because they become Gmail filters inside Gmail itself.
+
+**Can I just tell it what to do?**
+Yes: press **/** and type, for example, "trash promotions older than 6 months". It shows a preview of every step before anything happens. See [the command bar](START-AND-USE.md#the-command-bar).
 
 **Google asks me to sign in again every week.**
 Your Google project is in "Testing" mode, which limits sign-ins to 7 days. [Publish it](SETUP-GOOGLE.md#staying-signed-in) (no review needed for personal use).
 
 **How do I remove it completely?**
 1. Run `gmail-cleaner logout` (this also revokes its access at Google).
-2. Delete `~/.local/share/gmail-cleaner/` and `~/.config/gmail-cleaner/`.
-3. Run `pipx uninstall gmail-cleaner`.
+2. If you turned on Keep it tidy, run `gmail-cleaner automation off`.
+3. Delete `~/.local/share/gmail-cleaner/` and `~/.config/gmail-cleaner/`.
+4. Run `pipx uninstall gmail-cleaner`.

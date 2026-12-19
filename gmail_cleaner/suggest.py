@@ -23,8 +23,6 @@ import json
 import re
 import time
 
-import requests
-
 from . import analyze, llm, organize
 from .gmail import Gmail
 from .store import Store
@@ -342,7 +340,7 @@ RULES_SYSTEM = (
     "e.g. 'Notifications/GitHub'; prefer existing folders), optionally skipping the inbox and marking it read. "
     "Retention (archive or trash mail older than N days) only for promotions and notifications, never for banks, "
     "statements, taxes, receipts, security alerts or people. Don't propose rules for people. 'why' is one short "
-    "sentence of evidence from the numbers."
+    "sentence of evidence from the numbers. " + llm.UNTRUSTED_NOTE
 )
 RULES_SCHEMA = {
     "type": "object",
@@ -404,19 +402,8 @@ def _ask_rules(backend: str, payload: dict) -> tuple[list[dict], str]:
         body["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "low"}
     elif "gpt-oss" in model:
         body["reasoning_effort"] = "low"
-    headers = {"Content-Type": "application/json", "User-Agent": "gmail-cleaner/1.0"}
-    if cfg["key"]:
-        headers["Authorization"] = f"Bearer {cfg['key']}"
+    text = llm.chat(cfg, body, timeout=300)
     try:
-        r = requests.post(cfg["url"] + "/chat/completions", json=body, headers=headers, timeout=300)
-    except requests.RequestException as e:
-        raise llm.LLMError(f"cannot reach the model at {cfg['url']}") from e
-    if r.status_code == 429:
-        raise llm.LLMError("the model's rate limit or quota is used up; try again later")
-    if r.status_code >= 400:
-        raise llm.LLMError(f"model error {r.status_code}")
-    try:
-        text = r.json()["choices"][0]["message"].get("content") or ""
         rules = json.loads(text)["rules"]
     except (ValueError, KeyError, IndexError, TypeError) as e:
         raise llm.LLMError("the model's reply wasn't the JSON asked for") from e

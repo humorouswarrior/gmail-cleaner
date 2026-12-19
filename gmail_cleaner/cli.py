@@ -647,6 +647,8 @@ def cmd_ask(args):
             return say("Cancelled.")
         res = organize.add_rule(acct.gmail, acct.store, **r)
         return say(f"Rule {res['rule_id']} added: {res['description']}.")
+    if c["kind"] not in ("archive", "read", "trash", "label", "move", "mark_unread", "star", "unstar"):
+        return _ask_steps(acct, c, labels, args)
     p = nl.to_plan(acct.gmail, acct.store, acct.me, c, labels)
     show_plan(p)
     if not p.ids:
@@ -657,6 +659,40 @@ def cmd_ask(args):
         return say("Cancelled.")
     r = actions.apply(acct.gmail, acct.store, p)
     say(f"Done: {insights._n(r['changed'], 'message')}. Undo with: gmail-cleaner undo {r['action_id']}")
+
+
+def _ask_steps(acct, c: dict, labels, args):
+    """Folder changes, unsubscribe links, protection, retention and multi-step plans: preview, confirm, execute."""
+    from . import nl
+
+    try:
+        pv = nl.preview(acct.gmail, acct.store, acct.me, c["id"], labels)
+    except nl.NLError as e:
+        raise CLIError(str(e)) from e
+    for i, st in enumerate(pv["steps"], 1):
+        say(f"  {i}. {st['summary']}")
+        for subj in st["samples"][:3]:
+            say(dim(f"       {subj}"))
+        for key, n in st["left_alone"].items():
+            say(dim(f"       left alone: {n} {key}"))
+        for u in st.get("unsubscribe") or []:
+            say(f"       {u['sender']}: {u['url'] or u['mailto'] or 'no unsubscribe link'}")
+    if pv["over_cap"] and not args.big:
+        say(f"That changes {insights._n(pv['total']['count'], 'email')}: more than {nl.CAP:,} needs --big.")
+        return None
+    if args.dry_run:
+        return say(dim("Dry run: nothing changed."))
+    if not confirm("Do it?", args.yes):
+        return say("Cancelled.")
+    try:
+        res = nl.execute(acct.gmail, acct.store, acct.me, c["id"], labels, confirm=True, confirm_big=args.big)
+    except nl.NLError as e:
+        raise CLIError(str(e)) from e
+    for r in res["results"]:
+        say(("  done: " if r["ok"] else "  failed: ") + r["summary"])
+    if res["undo_ids"]:
+        say(dim("Undo with: " + "; ".join(f"gmail-cleaner undo {a}" for a in res["undo_ids"])))
+    return None
 
 
 def _triage_apply(acct, opt: dict, folder: str | None) -> str:
@@ -944,6 +980,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="preview only")
     p.add_argument("--json", action="store_true", help="with --dry-run: what was understood, as JSON")
     p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    p.add_argument("--big", action="store_true", help=f"allow changing more than {5000:,} emails in one go")
     p = listing(cmd("triage", cmd_triage, "go through the inbox one sender at a time: keep, archive, unsubscribe, move, trash"))
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--reset", action="store_true", help="forget earlier decisions")

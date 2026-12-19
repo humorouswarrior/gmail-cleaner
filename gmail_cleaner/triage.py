@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 
-from . import analyze, organize
+from . import actions, analyze, organize
 from .store import Store
 
 DECISIONS = ("keep", "archive", "unsubscribe", "move", "trash", "skip")
@@ -100,7 +100,40 @@ def _suggestion(store: Store, me: str, r: dict, rec: dict | None, labels: dict[s
     return _local_suggestion(r, rec)
 
 
-def _options(r: dict, folder: str | None) -> list[dict]:
+GROUP_FOR = {
+    "notifications": "Notifications",
+    "marketing": "Shopping",
+    "promotions": "Shopping",
+    "newsletter": "Newsletters",
+    "newsletters": "Newsletters",
+    "receipts": "Receipts",
+    "finance": "Finance",
+    "social": "Social",
+    "work": "Work",
+}
+
+
+def new_folder_name(r: dict, labels: dict[str, str] | None) -> str:
+    """A sensible new folder for a sender, from its AI or local category and its brand ("Notifications/GitHub",
+    "Shopping/Myntra"), that doesn't exist yet (else a numbered variant)."""
+    brand = organize._brand(r.get("domain") or r["from_addr"].rsplit("@", 1)[-1]) or "Mail"
+    ai = r.get("ai") or {}
+    group = GROUP_FOR.get(ai.get("category") or "") or GROUP_FOR.get(r.get("category") or "")
+    if not group and r.get("promotions"):
+        group = "Shopping"
+    base = f"{group}/{brand}" if group else brand
+    try:
+        base = organize.valid_folder(base)
+    except organize.OrganizeError:
+        base = organize.valid_folder(f"Senders/{brand}")
+    taken = {n.lower() for n in (labels or {}).values()}
+    name, i = base, 2
+    while name.lower() in taken:
+        name, i = f"{base} {i}", i + 1
+    return name
+
+
+def _options(r: dict, folder: str | None, new_name: str | None = None) -> list[dict]:
     s = r["from_addr"]
     target = {"senders": [s]}
     opts = [
@@ -128,6 +161,17 @@ def _options(r: dict, folder: str | None) -> list[dict]:
             "action": {"kind": "move", "target": target, "label": folder, "source": "inbox"},
         }
     )
+    if new_name:
+        opts.append(
+            {
+                "key": "n",
+                "label": "New folder…",
+                "decision": "move",
+                "new_folder": True,
+                "suggested_name": new_name,
+                "action": {"kind": "move", "target": target, "source": "inbox"},
+            }
+        )
     opts.append({"key": "t", "label": "Trash", "decision": "trash", "action": {"kind": "trash", "target": target}})
     return opts
 
@@ -168,7 +212,7 @@ def queue(store: Store, me: str, labels: dict[str, str] | None, limit: int = 20)
                 "category": r["category"],
                 "ai": {"category": ai["category"], "summary": ai["summary"]} if ai else None,
                 "suggestion": _suggestion(store, me, r, rec, labels),
-                "options": _options(r, folder),
+                "options": _options(r, folder, new_folder_name(r, labels)),
             }
         )
     return out
@@ -179,3 +223,24 @@ def remaining(store: Store, me: str) -> int:
     me = (me or "").lower()
     done = decisions(store)
     return sum(1 for r in analyze.senders(store, me, min_count=1, limit=100_000) if r["inbox"] and not r["protected"] and r["from_addr"] not in done)
+
+
+def move_to_new_folder(g, store: Store, sender: str, name: str, also_rule: bool = False) -> dict:
+    """Create folder `name` (nested names make their parents), move the sender's inbox mail into it through the
+    usual plan (starred and important mail stay put), optionally file their future mail there too, and record
+    the decision "move". Returns {plan_summary, action_id, folder, rule}."""
+    sender = (sender or "").strip().lower()
+    if not sender:
+        raise TriageError("which sender?")
+    try:
+        folder = organize.valid_folder(name)
+    except organize.OrganizeError as e:
+        raise TriageError(str(e)) from e
+    organize.create_folder(g, folder)
+    p = actions.plan(store, "move", [sender], label=folder, source=actions.INBOX)
+    applied = actions.apply(g, store, p) if p.ids else {"action_id": None, "changed": 0}
+    rule = None
+    if also_rule:
+        rule = organize.add_rule(g, store, "sender", sender, folder, apply_now=False)
+    decide(store, sender, "move")
+    return {"plan_summary": p.as_dict(), "action_id": applied["action_id"], "changed": applied["changed"], "folder": folder, "rule": rule}

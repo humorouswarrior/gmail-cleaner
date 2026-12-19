@@ -9,6 +9,7 @@ dependencies = ["google-auth>=2.30", "google-auth-oauthlib>=1.2", "requests>=2.3
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
+hosted = ["cryptography>=42"]
 
 [project.scripts]
 gmail-cleaner = "gmail_cleaner.cli:main"

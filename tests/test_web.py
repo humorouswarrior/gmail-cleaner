@@ -629,7 +629,10 @@ def test_page_in_a_browser(app):
         b.wait("document.querySelectorAll('#wins .win').length > 2")
         assert b.js("!document.querySelector('#tab-wins').classList.contains('hidden')")
         b.wait("document.querySelectorAll('#st-years .sbar').length > 0 && document.querySelectorAll('#st-domains .sbar').length > 0")
-        b.js("[...document.querySelectorAll('#wins .win')].find(w => w.textContent.includes(\"don't open\")).querySelector('button').click()")
+        b.js(
+            "[...document.querySelectorAll('#wins .win')].find(w => w.textContent.includes(\"don't open\"))"
+            ".querySelector('.win-acts .btn.primary').click()"
+        )
         b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg-unsub') !== null")
         assert b.js("document.querySelector('#dlg-unsub').checked") is True
         b.js("document.querySelector('#dlg-cancel').click()")
@@ -1524,3 +1527,488 @@ def test_suggestions_triage_and_command_bar_in_a_browser(app):
         c.ok("/api/triage/reset", {})
         c.job("/api/undo", {"action_id": moved["action_id"]})
         _delete_folders(c, "Browse")
+
+
+# ---------- details, Triage's new folder, commands that do things, the cloud flow; security ----------
+
+EVIL = "evil@xss.example"
+EVIL_NAME = '<img src=x onerror="window.__xss=1">'
+EVIL_SUBJECT = "<script>window.__xss=2</script><img src=x onerror=window.__xss=3>"
+
+
+def _add_evil(acc):
+    """A sender whose name, subject and unsubscribe links are attacks: they must only ever show as text."""
+    now = int(time.time())
+    with acc.store.db() as db:
+        for i in range(3):
+            db.execute(
+                "INSERT OR REPLACE INTO messages (id, thread_id, from_addr, from_name, domain, subject, snippet, date, size, labels,"
+                " unsub_url, unsub_mailto, one_click) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    f"evilmsg{i}",
+                    f"evilthr{i}",
+                    EVIL,
+                    EVIL_NAME,
+                    "xss.example",
+                    EVIL_SUBJECT,
+                    EVIL_SUBJECT,
+                    now - i * 86400,
+                    1000,
+                    " INBOX UNREAD ",
+                    "javascript:window.__xss=4",
+                    "data:text/html,<script>alert(1)</script>",
+                    0,
+                ),
+            )
+
+
+def _remove_evil(acc):
+    with acc.store.db() as db:
+        db.execute("DELETE FROM messages WHERE from_addr=?", (EVIL,))
+
+
+def test_win_detail(app):
+    c, acc, _ = app
+    w = next(w for w in c.ok("/api/wins")["wins"] if w.get("senders") and w.get("action"))
+    d = c.ok("/api/wins/detail?id=" + w["id"])
+    assert d["senders"] and d["totals"]["emails"] >= 1 and d["totals"]["senders"] >= 1
+    for s in d["senders"]:
+        assert {"from_addr", "count", "unread", "opened_pct", "bytes", "first", "last", "unsubscribe", "sample_subjects", "in_folders"} <= set(s)
+        assert s["gmail_url"].startswith("https://mail.google.com/")
+        u = s["unsubscribe"]
+        assert u is None or ((u["url"] is None or u["url"].startswith("https://")) and (u["mailto"] is None or u["mailto"].startswith("mailto:")))
+    assert d["samples"] and all(m["gmail_url"].startswith("https://mail.google.com/") and m["thread_id"] for m in d["samples"])
+    assert c.call("/api/wins/detail?id=no-such-win")[0] == 404
+    assert c.call("/api/wins/detail")[0] == 400
+
+
+def test_sender_detail_and_safe_links(app):
+    c, acc, _ = app
+    d = c.ok("/api/senders/detail?addr=news@techweekly.io")
+    assert d["from_addr"] == "news@techweekly.io" and d["count"] >= 1 and d["samples"] and 0 <= d["opened_pct"] <= 100
+    assert d["unsubscribe"]["mailto"].startswith("mailto:") and d["protected"] is False
+    assert c.call("/api/senders/detail?addr=nobody@nowhere.example")[0] == 404
+    assert c.call("/api/senders/detail")[0] == 400
+    _add_evil(acc)
+    try:
+        e = c.ok("/api/senders/detail?addr=" + EVIL)
+        assert e["unsubscribe"] is None  # javascript: and data: links never leave the server
+        assert e["name"] == EVIL_NAME  # the text itself is untouched: the page shows it as text
+        assert e["gmail_url"].startswith("https://mail.google.com/")
+    finally:
+        _remove_evil(acc)
+
+
+def test_triage_new_folder(app):
+    c, acc, _ = app
+    rules_before = {r["id"] for r in c.ok("/api/rules")["rules"]}
+    q = c.ok("/api/triage/queue?limit=40")["queue"]
+    s = next(x for x in q if x["count_in_inbox"] >= 1)["sender"]
+    n_inbox = len(_rows(acc, "SELECT id FROM messages WHERE from_addr=? AND labels LIKE '% INBOX %' AND labels NOT LIKE '% STARRED %'", s))
+    r = None
+    try:
+        assert c.call("/api/triage/new_folder", {"sender": s})[0] == 400
+        assert c.call("/api/triage/new_folder", {"name": "X"})[0] == 400
+        r = c.job("/api/triage/new_folder", {"sender": s, "name": "TriageTest/Box", "rule": True})
+        assert r["folder"] == "TriageTest/Box" and r["changed"] >= 1 and r["changed"] <= n_inbox
+        box = lid(acc, "TriageTest/Box")
+        moved = _rows(acc, "SELECT labels FROM messages WHERE from_addr=? AND labels LIKE ?", s, f"% {box} %")
+        assert len(moved) == r["changed"] and all(" INBOX " not in m["labels"] for m in moved)
+        assert any(x["pattern"] == s for x in c.ok("/api/rules")["rules"])  # future mail is filed there too
+        assert s not in [x["sender"] for x in c.ok("/api/triage/queue?limit=40")["queue"]]  # decided
+    finally:
+        if r and r.get("action_id"):
+            c.job("/api/undo", {"action_id": r["action_id"]})
+        _cleanup_rules(c, rules_before)
+        _delete_folders(c, "TriageTest")
+        c.ok("/api/triage/reset", {})
+
+
+def _fake_steps(monkeypatch, nl):
+    """nl.preview / nl.execute stand-ins: what the web layer does with them is under test here."""
+    ran = []
+
+    def preview(g, store, me, cmd, labels):
+        return [
+            {"kind": "create_folder", "summary": "Create the folder Zz/Test", "count": 0, "bytes": 0, "samples": [], "left_alone": {}},
+            {
+                "kind": "archive",
+                "summary": "Archive mail from deals@megastore.com",
+                "count": 12,
+                "bytes": 3000,
+                "samples": [{"id": "m1", "subject": "Deal"}],
+                "left_alone": {"starred": 1},
+            },
+            {"kind": "unsubscribe", "summary": "Unsubscribe from news@techweekly.io", "senders": ["news@techweekly.io"], "count": None},
+        ]
+
+    def execute(g, store, me, cmd, labels, confirm=True):
+        ran.append(cmd)
+        return {
+            "results": [
+                {"kind": "create_folder", "ok": True, "summary": "Created Zz/Test"},
+                {"kind": "archive", "ok": True, "summary": "Archived 12"},
+            ],
+            "undo_ids": [],
+        }
+
+    monkeypatch.setattr(nl, "preview", preview, raising=False)
+    monkeypatch.setattr(nl, "execute", execute, raising=False)
+    return ran
+
+
+def test_nl_commands_run_only_by_server_side_id(app, monkeypatch):
+    c, acc, srv = app
+    nl = web.engine("nl")
+    ran = _fake_steps(monkeypatch, nl)
+    r = c.ok("/api/nl/command", {"text": "archive all from deals@megastore.com", "backend": "offline"})
+    assert r["cmd_id"] and r["text"] == "archive all from deals@megastore.com"
+    # a page can't hand in a command of its own: only ids the server gave out work, and only after a preview
+    assert c.call("/api/nl/execute", {"command": {"kind": "trash", "target": {"query": "in:anywhere"}}})[0] == 410
+    assert c.call("/api/nl/execute", {"cmd_id": "0" * 16})[0] == 410
+    assert c.call("/api/nl/preview", {"cmd_id": "nope"})[0] == 410
+    assert c.call("/api/nl/execute", {"cmd_id": r["cmd_id"]})[0] == 400  # preview first
+    pv = c.ok("/api/nl/preview", {"cmd_id": r["cmd_id"], "command": {"kind": "trash"}})
+    assert [s["kind"] for s in pv["steps"]] == ["create_folder", "archive", "unsubscribe"] and pv["total"] == 12
+    links = pv["steps"][2]["links"]
+    assert links[0]["sender"] == "news@techweekly.io" and links[0]["mailto"].startswith("mailto:")  # shown to click, never sent
+    res = c.job("/api/nl/execute", {"cmd_id": r["cmd_id"]})
+    assert [x["ok"] for x in res["results"]] == [True, True]
+    assert ran[0]["kind"] == "archive" and ran[0]["target"] == r["target"]  # exactly what was parsed, not what was posted
+    assert not any(k.startswith("_") for k in ran[0])
+    assert c.call("/api/nl/execute", {"cmd_id": r["cmd_id"]})[0] == 410  # used up
+    # expired ids are refused too
+    r2 = c.ok("/api/nl/command", {"text": "archive all from deals@megastore.com", "backend": "offline"})
+    t, cmd = srv.app.cmds[r2["cmd_id"]]
+    srv.app.cmds[r2["cmd_id"]] = (t - web.PLAN_TTL - 1, cmd)
+    assert c.call("/api/nl/preview", {"cmd_id": r2["cmd_id"]})[0] == 410
+
+
+def test_nl_steps_flag_dangerous_ones(app, monkeypatch):
+    c, _, _ = app
+    nl = web.engine("nl")
+    monkeypatch.setattr(nl, "preview", lambda *a, **k: [{"kind": "delete_folder", "summary": "Delete Old", "count": 0}], raising=False)
+    r = c.ok("/api/nl/command", {"text": "archive all from deals@megastore.com", "backend": "offline"})
+    pv = c.ok("/api/nl/preview", {"cmd_id": r["cmd_id"]})
+    assert pv["danger"] is True and pv["steps"][0]["danger"] is True
+    monkeypatch.setattr(nl, "preview", lambda *a, **k: [{"kind": "archive", "summary": "Archive lots", "count": web.BIG_STEP}], raising=False)
+    assert c.ok("/api/nl/preview", {"cmd_id": r["cmd_id"]})["danger"] is True
+
+
+def test_new_endpoints_need_the_token_and_limits(app):
+    c, _, _ = app
+    for path, body in [
+        ("/api/nl/preview", {"cmd_id": "x"}),
+        ("/api/nl/execute", {"cmd_id": "x"}),
+        ("/api/nl/command", {"text": "archive all"}),
+        ("/api/triage/new_folder", {"sender": "a@b.c", "name": "X"}),
+        ("/api/wins/detail?id=old-promotions", None),
+        ("/api/senders/detail?addr=news@techweekly.io", None),
+    ]:
+        assert c.call(path, body, token=False)[0] == 403, path
+        assert c.call(path, body, token="f" * 32)[0] == 403, path
+        assert c.call(path, body, host="evil.example.com")[0] == 403, path
+    code, j, _ = c.call("/api/nl/command", {"text": "archive " + "x" * (web.MAX_COMMAND + 1)})
+    assert code == 413
+    # a negative or nonsense Content-Length is refused, never read to the end of the stream
+    for n in ("-1", "abc"):
+        s = socket.create_connection(urlsplit_host(c.url))
+        try:
+            s.sendall(
+                (
+                    f"POST /api/nl/command HTTP/1.1\r\nHost: 127.0.0.1\r\nX-GC-Token: {c.token}\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {n}\r\nConnection: close\r\n\r\n"
+                ).encode()
+            )
+            s.settimeout(10)
+            assert b" 400 " in s.recv(4096).split(b"\r\n")[0]
+        finally:
+            s.close()
+
+
+def urlsplit_host(url):
+    from urllib.parse import urlsplit
+
+    u = urlsplit(url)
+    return u.hostname, u.port
+
+
+def test_ai_settings_show_what_the_server_fixes(app, tmp_path, monkeypatch):
+    c, _, _ = app
+    from gmail_cleaner import auth as gauth
+
+    monkeypatch.setattr(gauth, "CONFIG_DIR", str(tmp_path))
+    for k in ("LLM_CLOUD_KEY", "LLM_CLOUD_KEY_FILE", "LLM_CLOUD_URL", "LLM_CLOUD_MODEL", "LLM_BACKEND", "LLM_DEFAULT_BACKEND", "LLM_CLOUD_PROVIDER"):
+        monkeypatch.delenv(k, raising=False)
+    s = c.ok("/api/ai/settings")
+    assert s["default_backend"] == "local" and s["locked_by_env"] == []
+    c.ok("/api/ai/key", {"key": "gsk_testkey_abcd"})
+    assert c.ok("/api/ai/settings")["default_backend"] == "local"  # saving a key never makes cloud the default
+    monkeypatch.setenv("LLM_DEFAULT_BACKEND", "cloud")
+    s = c.ok("/api/ai/settings")
+    assert s["default_backend"] == "cloud" and "default_backend" in s["locked_by_env"]
+    assert "gsk_testkey_abcd" not in json.dumps(s)
+
+
+class FakeAI:
+    """An OpenAI-compatible model on localhost: "OK" to a test, a command reading to anything with a JSON schema."""
+
+    def __init__(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.seen = []
+        fake = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, body):
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._send({"data": [{"id": "fake-cloud"}]})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.seen.append({"auth": self.headers.get("Authorization"), "body": body})
+                if "response_format" in body:
+                    answer = {"kind": "archive", "senders": ["deals@megastore.com"], "explanation": "Archive the MegaStore deals.", "unsure": []}
+                    return self._send({"choices": [{"message": {"content": json.dumps(answer)}}]})
+                self._send({"choices": [{"message": {"content": "OK"}}]})
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/v1"
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+@pytest.mark.skipif(not BROWSER, reason="no Chromium-family browser found")
+def test_details_triage_folder_steps_and_cloud_in_a_browser(app, tmp_path, monkeypatch):
+    c, acc, _ = app
+    from gmail_cleaner import auth as gauth
+
+    monkeypatch.setattr(gauth, "CONFIG_DIR", str(tmp_path))  # never the user's own AI settings
+    for k in ("LLM_CLOUD_KEY", "LLM_CLOUD_KEY_FILE", "LLM_CLOUD_URL", "LLM_CLOUD_MODEL", "LLM_BACKEND", "LLM_DEFAULT_BACKEND", "LLM_CLOUD_PROVIDER"):
+        monkeypatch.delenv(k, raising=False)
+    nl = web.engine("nl")
+    _fake_steps(monkeypatch, nl)
+    real_parse = nl.parse_command
+
+    def parse(text, labels, backend=None, **kw):
+        if text.startswith("Make a Shopping folder"):
+            return {
+                "kind": "plan",
+                "steps": [
+                    {"kind": "create_folder", "label": "Shopping"},
+                    {"kind": "move", "target": {"senders": ["deals@megastore.com"]}, "label": "Shopping"},
+                ],
+                "target": None,
+                "label": None,
+                "source": None,
+                "rule": None,
+                "explanation": "Make Shopping, then move MegaStore there.",
+                "unsure": [],
+                "via": "offline",
+            }
+        return real_parse(text, labels, backend, **kw)
+
+    monkeypatch.setattr(nl, "parse_command", parse)
+    fake = FakeAI()
+    rules_before = {r["id"] for r in c.ok("/api/rules")["rules"]}
+    key = "gsk_browser_secret_9876"
+    _add_evil(acc)
+    proc, prof, b = _start_browser()
+    try:
+        b.send("Emulation.setDeviceMetricsOverride", width=1400, height=900, deviceScaleFactor=1, mobile=False)
+        b.send("Page.navigate", url=c.url + "/")
+        b.wait("document.querySelectorAll('#wins .win .win-details').length > 0")
+        # Quick wins: Details opens the drawer with every sender, unsubscribe links, a sample and what's left alone
+        b.js("[...document.querySelectorAll('#wins .win')].find(w => w.querySelector('.win-toggle'))?.querySelector('.win-details').click(); 'ok'")
+        b.wait("document.querySelector('#wd-dlg').open && document.querySelectorAll('#wd-body .wd-row').length > 0", 20)
+        assert b.js("document.querySelectorAll('#wd-body .fp-cards .card').length") == 4
+        assert "All" in b.js("document.querySelector('#wd-sel').textContent")
+        b.js("document.querySelector('#wd-body .wd-row input[type=checkbox]').click(); 'ok'")
+        assert " of " in b.js("document.querySelector('#wd-sel').textContent")
+        b.js("document.querySelector('#wd-body .wd-more').click(); 'ok'")
+        b.wait("document.querySelector('#wd-body tr.detail .sd') !== null", 20)
+        assert all(
+            href.startswith(("https://", "http://", "mailto:"))
+            for href in b.js("[...document.querySelectorAll('#wd-body a')].map(a => a.getAttribute('href'))")
+        )
+        assert b.js("[...document.querySelectorAll('#wd-body a[target=_blank]')].every(a => a.rel === 'noopener noreferrer')")
+        _shots(b, "win-detail", full=False)
+        b.js("document.querySelector('#wd-go').click()")
+        b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg .plan-count') !== null", 10)
+        b.js("document.querySelector('#dlg-cancel').click()")
+        b.wait("!document.querySelector('#dlg').open", 5)
+        # Senders: the caret opens the sender's whole story
+        b.js("document.querySelector('.tabs button[data-tab=senders]').click()")
+        b.wait("document.querySelectorAll('#senders-table .row-caret').length > 2", 20)
+        b.js("document.querySelector('#senders-table tr[data-addr=\"news@techweekly.io\"] .row-caret').click(); 'ok'")
+        b.wait("document.querySelector('#senders-table tr.detail .sd .sd-kpis') !== null", 20)
+        _shots(b, "sender-detail", full=False)
+        # Triage: N makes a folder (any name, nested), with "file future mail here too"
+        b.js("document.querySelector('.tabs button[data-tab=triage]').click()")
+        b.wait("document.querySelector('#tg-card .tg-card') !== null", 20)
+        assert b.js("!!document.querySelector('#tg-card .tg-btn[data-key=new]')")
+        b.js("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'n', bubbles: true})); 'ok'")
+        b.wait("document.querySelector('#tg-folder') !== null && document.querySelector('#tg-rule').checked", 10)
+        sender = b.js("document.querySelector('#tg-card .tg-card').dataset.sender")
+        b.js("{ const i = document.querySelector('#tg-folder'); i.value = 'TriageUI/Box'; } 'ok'")
+        b.js("document.querySelector('#tg-form-go').click()")
+        b.wait("document.querySelector('#tg-ok') !== null && document.querySelector('#tg-ok').textContent.includes('Create')", 10)
+        _shots(b, "triage-new-folder", full=False)
+        b.js("document.querySelector('#tg-ok').click()")
+        b.wait("document.querySelector('#tg-count').textContent.startsWith('2 of')", 10)
+        b.wait(
+            "[...document.querySelectorAll('#folder-list option')].some(o => o.value === 'TriageUI/Box')",
+            20,
+        )
+        assert any(r["pattern"] == sender and r["folder"] == "TriageUI/Box" for r in c.ok("/api/rules")["rules"])
+        # Move: the confirm lets you pick any folder, not only the suggested one
+        b.js("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'm', bubbles: true})); 'ok'")
+        b.wait("document.querySelector('#tg-ok, #tg-folder') !== null", 10)
+        if b.js("!!document.querySelector('#tg-change')"):
+            b.js("document.querySelector('#tg-change').click()")
+        b.wait("document.querySelector('#tg-folder') !== null && document.querySelector('#tg-folder').getAttribute('list') === 'folder-list'", 10)
+        b.js("document.querySelector('#tg-folder').dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true})); 'ok'")
+        # the command bar: several steps previewed with numbers, one Do it, results
+        b.js("document.querySelector('.tabs button[data-tab=wins]').click()")
+        b.js("document.dispatchEvent(new KeyboardEvent('keydown', {key: '/', bubbles: true})); 'ok'")
+        b.wait("document.querySelector('#cmd-dlg').open && document.querySelectorAll('#cmd-res .cmd-chip').length === 4", 5)
+        b.js("[...document.querySelectorAll('#cmd-res .cmd-chip')].find(x => x.textContent.startsWith('Make a Shopping')).click()")
+        b.wait("document.querySelectorAll('#cmd-res .cmd-step').length === 3 && document.querySelector('#cmd-do') !== null", 20)
+        assert "12 emails" in b.js("document.querySelector('#cmd-res').textContent")
+        assert b.js("!!document.querySelector('#cmd-res .cmd-unsub a[href^=\"mailto:\"]')")
+        _shots(b, "command-steps", full=False)
+        b.js("document.querySelector('#cmd-do').click()")
+        b.wait("document.querySelector('#cmd-res .cmd-done') !== null", 20)
+        assert "Done: 2 of 2 steps" in b.js("document.querySelector('#cmd-res .cmd-k').textContent")
+        _shots(b, "command-results", full=False)
+        b.js("document.querySelector('#cmd-dlg').close()")
+        # XSS: names, subjects, snippets and links from mail are only ever text, in every new panel
+        b.js(
+            f"document.body.append(senderDetailBox({json.dumps(EVIL)}));"
+            f"document.body.append(stepCard({{kind: 'unsubscribe', summary: {json.dumps(EVIL_NAME)}, samples: [{json.dumps(EVIL_SUBJECT)}],"
+            f" links: [{{sender: {json.dumps(EVIL)}, url: 'javascript:window.__xss=5', mailto: 'data:text/html,x'}}]}}, 0)); 'ok'"
+        )
+        b.wait(f"document.querySelector('[data-sd={json.dumps(EVIL)}] .sd-kpis') !== null", 20)
+        b.js("document.querySelector('.tabs button[data-tab=senders]').click()")
+        b.js("{ const i = document.querySelector('#f-search'); i.value = 'xss.example'; i.dispatchEvent(new Event('input', {bubbles: true})); } 'ok'")
+        b.wait(f"document.querySelector('#senders-table tr[data-addr={json.dumps(EVIL)}]') !== null", 20)
+        b.js(f"document.querySelector('#senders-table tr[data-addr={json.dumps(EVIL)}] .row-caret').click(); 'ok'")
+        b.wait("document.querySelector('#senders-table tr.detail .sd') !== null", 20)
+        time.sleep(0.5)
+        assert b.js("window.__xss === undefined")
+        assert b.js("document.querySelectorAll('img[src=x], script:not([src])').length") == 0
+        assert b.js("[...document.querySelectorAll('a')].every(a => !/^\\s*(javascript|data|vbscript):/i.test(a.getAttribute('href') || ''))")
+        assert EVIL_NAME in b.js("document.body.textContent")
+        # Cloud AI: Local is the default; cloud is chosen explicitly: Cloud, key, Test, Make default, Save
+        b.js("document.querySelector('#ai-settings-btn').click()")
+        b.wait("document.querySelector('#ai-dlg').open && document.querySelector('#ai-default button.on') !== null", 10)
+        assert b.js("document.querySelector('#ai-default button.on').dataset.b") == "local"
+        b.js("{ const p = document.querySelector('#ai-c-provider'); p.value = 'custom'; p.dispatchEvent(new Event('change')); } 'ok'")
+        b.js(f"document.querySelector('#ai-c-url').value = {json.dumps(fake.url)}; document.querySelector('#ai-c-model').value = 'fake-cloud'; 'ok'")
+        b.js(f"document.querySelector('#ai-c-key').value = {json.dumps(key)}; 'ok'")
+        b.js("document.querySelector('#ai-c-key').dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); 'ok'")
+        b.wait("document.querySelector('#ai-c-keybox code') !== null", 10)  # saved: only the hint shows
+        assert b.js("document.querySelector('#ai-dlg').open")  # Enter saved the key; it didn't close the dialog
+        s = c.ok("/api/ai/settings")
+        assert s["cloud"]["key_set"] and s["default_backend"] == "local"  # a key alone never makes cloud the default
+        b.js("document.querySelector('#ai-c-test').click()")
+        b.wait("document.querySelector('#ai-c-res').classList.contains('res-ok')", 20)
+        assert c.ok("/api/ai/settings")["default_backend"] == "local"  # testing doesn't either
+        assert fake.seen and fake.seen[-1]["auth"] == "Bearer " + key
+        assert b.js("!!document.querySelector('#ai-make-default')")
+        _shots(b, "ai-cloud", full=False)
+        assert key not in b.js("document.documentElement.outerHTML")  # write-only
+        b.js("document.querySelector('#ai-dlg').close()")
+        # cloud for one tab, without making it the default
+        b.wait("document.querySelector('#ai-backend button[data-b=cloud]').getAttribute('aria-disabled') === 'false'", 10)
+        b.js("document.querySelector('#ai-backend button[data-b=cloud]').click()")
+        assert b.js("document.querySelector('#ai-backend button[data-b=cloud]').classList.contains('on')")
+        assert c.ok("/api/ai/settings")["default_backend"] == "local"
+        n = len(fake.seen)
+        b.js("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'k', ctrlKey: true, bubbles: true})); 'ok'")
+        b.wait("document.querySelector('#cmd-dlg').open", 5)
+        b.js("{ const i = document.querySelector('#cmd-input'); i.value = 'archive the megastore deals'; } 'ok'")
+        b.js("document.querySelector('#cmd-input').dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true})); 'ok'")
+        b.wait("document.querySelector('#dlg').open", 10)  # sending to the cloud is asked first
+        b.js("document.querySelector('#dlg-ok').click()")
+        b.wait("document.querySelector('#cmd-go') !== null", 20)
+        assert len(fake.seen) > n and fake.seen[-1]["auth"] == "Bearer " + key and "response_format" in fake.seen[-1]["body"]
+        b.js("document.querySelector('#cmd-dlg').close()")
+        assert c.ok("/api/ai/settings")["default_backend"] == "local"
+        # Make cloud the default: only when asked, and kept with Save
+        b.js("document.querySelector('#ai-settings-btn').click()")
+        b.wait("document.querySelector('#ai-dlg').open", 10)
+        b.js("document.querySelector('#ai-c-test').click()")
+        b.wait("document.querySelector('#ai-make-default') !== null", 20)
+        b.js("document.querySelector('#ai-make-default').click()")
+        assert b.js("document.querySelector('#ai-default button.on').dataset.b") == "cloud"
+        b.js("document.querySelector('#ai-save').click()")
+        b.wait("!document.querySelector('#ai-dlg').open", 10)
+        assert c.ok("/api/ai/settings")["default_backend"] == "cloud"
+        # a hosted copy fixes the default: shown read-only, "set by the server"
+        monkeypatch.setenv("LLM_DEFAULT_BACKEND", "cloud")
+        b.js("document.querySelector('#ai-settings-btn').click()")
+        b.wait("document.querySelector('#ai-dlg').open && document.querySelector('#ai-default button').disabled", 10)
+        assert "Set by the server" in b.js("document.querySelector('#ai-default-note').textContent")
+        b.js("document.querySelector('#ai-dlg').close()")
+        assert b.errors() == []
+    finally:
+        proc.terminate()
+        shutil.rmtree(prof, ignore_errors=True)
+        fake.close()
+        _remove_evil(acc)
+        for a in c.ok("/api/history")["actions"]:
+            if a["kind"] == "move" and "TriageUI" in (a.get("detail") or "") and a.get("undoable"):
+                c.job("/api/undo", {"action_id": a["id"]})
+        _cleanup_rules(c, rules_before)
+        _delete_folders(c, "TriageUI")
+        c.ok("/api/triage/reset", {})
+
+
+def test_nl_commands_with_the_real_engine(app):
+    """Plain-English commands that do things, end to end with nl's own parser, preview and execute (no AI model)."""
+    c, acc, _ = app
+    nl = web.engine("nl")
+    if not hasattr(nl, "execute"):
+        pytest.skip("nl.execute isn't in this version")
+    try:
+        r = c.ok("/api/nl/command", {"text": "create folder ZzReal", "backend": "offline"})
+        assert r["kind"] == "create_folder" and r["cmd_id"]
+        pv = c.ok("/api/nl/preview", {"cmd_id": r["cmd_id"]})
+        assert pv["steps"][0]["kind"] == "create_folder" and pv["danger"] is False
+        res = c.job("/api/nl/execute", {"cmd_id": r["cmd_id"]})
+        assert res["results"][0]["ok"] is True
+        assert any(f["name"] == "ZzReal" for f in c.ok("/api/folders/manage")["folders"])
+        # a mail change: counted in the preview, done once, and undoable
+        r = c.ok("/api/nl/command", {"text": "star mail from news@techweekly.io", "backend": "offline"})
+        pv = c.ok("/api/nl/preview", {"cmd_id": r["cmd_id"]})
+        n = pv["steps"][0]["count"]
+        assert n >= 1 and pv["total"] == n
+        res = c.job("/api/nl/execute", {"cmd_id": r["cmd_id"]})
+        assert res["results"][0]["ok"] and res["undo_ids"]
+        starred = _rows(acc, "SELECT id FROM messages WHERE from_addr='news@techweekly.io' AND labels LIKE '% STARRED %'")
+        assert len(starred) >= n
+        for aid in reversed(res["undo_ids"]):
+            c.job("/api/undo", {"action_id": aid})
+        assert len(_rows(acc, "SELECT id FROM messages WHERE from_addr='news@techweekly.io' AND labels LIKE '% STARRED %'")) < len(starred)
+        assert c.call("/api/nl/execute", {"cmd_id": r["cmd_id"]})[0] == 410  # single use
+        # unsubscribe only shows links: nothing is sent
+        r = c.ok("/api/nl/command", {"text": "unsubscribe from news@techweekly.io", "backend": "offline"})
+        pv = c.ok("/api/nl/preview", {"cmd_id": r["cmd_id"]})
+        links = pv["steps"][0]["links"]
+        assert links and all((x["url"] or "").startswith("https://") or (x["mailto"] or "").startswith("mailto:") for x in links)
+    finally:
+        _delete_folders(c, "ZzReal")

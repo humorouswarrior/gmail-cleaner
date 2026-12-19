@@ -15,12 +15,20 @@ const S = {
 };
 const PAGE = 100;
 
+// links the page may show: web pages, mail, and the app's own paths; never javascript:, data:, vbscript:, …
+function safeUrl(v) {
+  const u = String(v || "").trim();
+  if (/^(https?:\/\/|mailto:)/i.test(u)) return true;
+  return /^\/(?!\/)/.test(u) || /^#/.test(u);  // same-site path (not //host) or a fragment
+}
+const openSafe = (u) => { if (safeUrl(u) && !/^[/#]/.test(String(u).trim())) window.open(u, "_blank", "noopener,noreferrer"); };
 function h(tag, attrs = {}, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (v == null || v === false) continue;
     if (k === "class") e.className = v;
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if ((k === "href" || k === "src" || k === "action") && !safeUrl(v)) continue;  // never javascript:, data:, …
     else if (v === true) e.setAttribute(k, "");
     else e.setAttribute(k, v);
   }
@@ -41,7 +49,8 @@ function icon(name, cls = "") {
 }
 // an icon-only button: the label is both the tooltip and the accessible name
 const ib = (name, label, onclick, cls = "") => h("button", { class: "icon-btn " + cls, title: label, "aria-label": label, type: "button", onclick }, icon(name));
-const ext = (href, text, title) => h("a", { href, target: "_blank", rel: "noopener noreferrer", title: title || null }, text);
+const ext = (href, text, title) => (safeUrl(href) && !/^[/#]/.test(String(href).trim())
+  ? h("a", { href, target: "_blank", rel: "noopener noreferrer", title: title || null }, text) : null);
 
 const fmtN = (n) => Number(n || 0).toLocaleString();
 const plural = (n, word, many = word + "s") => `${fmtN(n)} ${n === 1 ? word : many}`;
@@ -90,7 +99,12 @@ async function api(path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const j = await r.json().catch(() => ({ error: r.status + " " + r.statusText }));
-  if (!r.ok) throw new Error(j.error || r.statusText);
+  if (!r.ok) {
+    const err = Object.assign(new Error(j.error || r.statusText), { status: r.status });
+    hostedCount(path, false, err);
+    throw err;
+  }
+  hostedCount(path, true);
   return j;
 }
 async function download(path, body, fallback) {
@@ -221,7 +235,8 @@ async function refreshStatus() {
   const st = S.status;
   $("#who").textContent = st.me;
   $("#acct-avatar").textContent = initials("", st.me);
-  $("#demo-banner").classList.toggle("hidden", !st.demo);
+  $("#demo-banner").classList.toggle("hidden", !st.demo && !st.hosted);
+  if (st.hosted) renderHosted();
   renderLastSync();
   const o = st.overview;
   const cards = [["mail", "Messages", fmtN(o.n), "big"], ["drive", "Space used", fmtSize(o.size), "big"], ["mail", "Unread", fmtN(o.unread)],
@@ -237,7 +252,58 @@ function renderLastSync() {
   el.title = exact(t);
 }
 
+// ---------- the hosted app: a demo mailbox per visitor, or a signed-in (allowlisted) Gmail account ----------
+const HOSTED_AI = new Set(["ai/classify", "ai/test", "nl/command", "nl/filter", "nl/preview"]);
+function aiLeft() {
+  const st = S.status;
+  return st && st.hosted && st.ai_per_day ? Math.max(0, st.ai_per_day - (st.ai_used_today || 0)) : null;
+}
+function renderHosted() {
+  const st = S.status, demo = st.session !== "real";
+  $("#auto-btn").classList.add("hidden");  // no background timers on a shared server
+  const left = aiLeft();
+  const quota = left === null ? null : h("span", { class: "hosted-quota", title: "Cloud AI requests this session can still make today" },
+    left ? `AI requests left today: ${left} of ${st.ai_per_day}` : `No AI requests left today (the limit is ${st.ai_per_day}); try again tomorrow`);
+  const banner = $("#demo-banner");
+  banner.classList.toggle("signed-in", !demo);
+  fill(banner, [icon("info"),
+    h("span", {}, demo ? "Demo mailbox: synthetic mail. Nothing touches a real account." : `Signed in as ${st.email}. Changes apply to your real Gmail, with a preview first.`),
+    quota ? h("span", { class: "muted" }, " · ") : null, quota,
+    h("span", { class: "spacer" }),
+    demo && st.can_sign_in ? h("a", { class: "btn sm", href: "/oauth/start" }, icon("user"), "Sign in with Google") : null]);
+  const btn = $("#acct-btn"), menu = $("#acct-menu");
+  btn.disabled = false;
+  btn.setAttribute("aria-label", demo ? "Demo mailbox: start over or sign in" : `Account ${st.email}: sign out`);
+  menu.replaceChildren(...[
+    h("div", { class: "cur" }, demo ? "A demo mailbox, just for this browser" : "Signed in as " + st.email),
+    demo && st.can_sign_in ? h("a", { role: "menuitem", class: "menu-link", href: "/oauth/start" }, icon("user"), "Sign in with Google") : null,
+    h("div", { class: "sep" }),
+    h("button", { role: "menuitem", type: "button", onclick: () => hostedSignOut(false) }, icon("logout"), demo ? "Start over with a fresh demo mailbox" : "Sign out"),
+    demo ? null : h("button", { role: "menuitem", type: "button", onclick: () => hostedSignOut(true) }, icon("trash"), "Sign out and forget me"),
+  ].filter(Boolean));
+}
+async function hostedSignOut(revoke) {
+  toggleAcctMenu(false);
+  const demo = S.status.session !== "real";
+  const [title, text] = demo ? ["Start over?", "Your demo mailbox and everything done in it is discarded, and a fresh one is made."]
+    : revoke ? ["Sign out and forget me?", "Signs you out, removes your saved sign-in and cached mail list from this server, and asks Google to revoke its access. Your Gmail itself is unchanged."]
+      : ["Sign out?", "You'll need to sign in with Google again to come back to your mailbox."];
+  if (!(await ask(title, [h("p", {}, text)], demo ? "Start over" : "Sign out", !demo))) return;
+  try { await api("logout" + (revoke ? "?revoke=1" : ""), {}); } catch (e) { return toast(e.message); }
+  location.replace("/");
+}
+// count a cloud request against the hosted daily limit as it's made (the server keeps the real count)
+function hostedCount(path, ok, err) {
+  const st = S.status;
+  if (!st || !st.hosted || !HOSTED_AI.has(path.split("?")[0])) return;
+  if (ok) st.ai_used_today = (st.ai_used_today || 0) + 1;
+  else if (err && err.status === 429 && /AI requests/.test(err.message)) st.ai_used_today = st.ai_per_day;
+  else return;
+  renderHosted();
+}
+
 async function loadAccounts() {
+  if (S.status && S.status.hosted) return;  // the hosted app has no account switcher (see renderHosted)
   let a;
   try { a = await api("accounts"); } catch (e) { return; }
   const btn = $("#acct-btn"), menu = $("#acct-menu");
@@ -341,7 +407,9 @@ function renderSenders() {
         ib("archive", "Archive", () => act("archive", [s.from_addr])),
         ib("move", "Move to a folder…", () => moveDialog({ senders: [s.from_addr] })),
         s.has_unsubscribe ? ib("bell-off", "Unsubscribe in one click", () => unsubscribe(s.from_addr)) : null,
-        ib("trash", "Move to Trash", () => act("trash", [s.from_addr]), "danger"))));
+        ib("trash", "Move to Trash", () => act("trash", [s.from_addr]), "danger"),
+        h("button", { class: "icon-btn row-caret" + (S.open.has(s.from_addr) ? " open" : ""), type: "button", "aria-expanded": String(S.open.has(s.from_addr)),
+          title: "More about this sender", "aria-label": "More about " + s.from_addr, onclick: () => toggleDetail(s.from_addr) }, icon("chevron")))));
     if (S.open.has(s.from_addr)) rows.push(h("tr", { class: "detail", "data-detail": s.from_addr }, h("td", { colspan: 8 }, h("span", { class: "skel w40" }))));
   }
   tb.replaceChildren(...rows);
@@ -375,6 +443,7 @@ async function fillDetail(addr) {
   if (!cell) return;
   const rec = d.recommendation;
   cell.replaceChildren(h("div", { class: "detail-grid" },
+    senderDetailBox(addr, true, { samples: false }),
     rec ? h("div", { class: "suggest" }, icon("folder"), h("span", {}, "Suggested folder: ", h("b", {}, rec.folder)), sourcePill(rec.source),
       h("span", { class: "muted small" }, rec.reason), h("span", { class: "spacer" }),
       h("button", { class: "btn sm primary", type: "button", onclick: () => planApply({ kind: "move", target: { senders: [addr] }, label: rec.folder }) }, "Move to " + rec.folder)) : null,
@@ -576,6 +645,11 @@ async function undo(aid) {
 }
 
 // ---------- AI: the Local / Cloud toggle, classification, settings ----------
+// The saved default (AI settings) is Local until the user picks Cloud there themselves. The sidebar toggle only chooses
+// the model for this tab: using the cloud once never changes the default.
+const aiDefault = () => (S.aiSettings && S.aiSettings.default_backend) || "local";
+// the backend to ask for: only when this tab's choice differs from the default (so the default keeps its offline fallback)
+const aiChoice = () => (S.ai && S.ai !== aiDefault() ? S.ai : undefined);
 function renderAiToggle() {
   const st = S.status;
   if (!st) return;
@@ -586,35 +660,62 @@ function renderAiToggle() {
     b.setAttribute("aria-disabled", String(off));  // aria-disabled, not disabled: the tooltip still shows on hover
     b.classList.toggle("off", off);
     b.classList.toggle("on", b.dataset.b === S.ai);
+    b.setAttribute("aria-pressed", String(b.dataset.b === S.ai));
     b.title = b.dataset.b === "local" ? (st.ai.local ? "A model server on this machine: nothing leaves it" : "No local model server is running (see AI settings)")
-      : (cloudReady ? "A cloud model: sender names, subjects and previews are sent" : "Set up cloud AI in Settings");
+      : (cloudReady ? "A cloud model: sender names, subjects and previews are sent" : "Set up cloud AI in AI settings first");
   }
   const none = !st.ai.local && !cloudReady;
   $("#ai-run").disabled = S.ai === "local" ? !st.ai.local : !cloudReady;
+  const tabOnly = S.ai !== aiDefault() ? ` (this tab only; the default is ${aiDefault() === "cloud" ? "Cloud" : "Local"})` : "";
   $("#ai-note").textContent = none ? "No model available: start a local model server, or set up cloud AI in AI settings." :
-    S.ai === "cloud" ? "Cloud: sender names, subjects and previews go to the provider." : st.ai.local ? "Local: nothing leaves this machine." : "The local model server isn't running.";
+    (S.ai === "cloud" ? "Cloud: sender names, subjects and previews go to the provider." : st.ai.local ? "Local: nothing leaves this machine." : "The local model server isn't running.") + tabOnly;
 }
-async function setAiBackend(b) {
-  if (b === "cloud" && !S.status.ai.cloud) return openAiSettings();
+function setAiBackend(b) {
+  if (b === "cloud" && !S.status.ai.cloud) return openAiSettings({ cloud: true });
   S.ai = b;
+  sessionStorage.setItem("gc-ai", b);
   renderAiToggle();
-  try { S.aiSettings = await api("ai/settings", { default_backend: b }); } catch (e) { toast(e.message); }
+}
+// sending to the cloud is asked once per tab, whatever it's for
+async function cloudOk(what) {
+  if (sessionStorage.getItem("gc-cloud-ok")) return true;
+  const ok = await ask("Use the cloud model?", [h("p", {}, what),
+    h("p", { class: "muted small" }, "Full emails and attachments are never sent. The local model keeps everything on this machine. You're asked once per tab.")], "Use the cloud");
+  if (ok) sessionStorage.setItem("gc-cloud-ok", "1");
+  return ok;
+}
+// the backend a feature will use (this tab's choice, else the default), and an OK when that's the cloud
+async function aiReady(what) {
+  const b = S.ai || aiDefault();
+  return b !== "cloud" || cloudOk(what);
 }
 async function classify() {
   const backend = S.ai;
-  if (backend === "cloud" && !sessionStorage.getItem("gc-cloud-ok")) {
-    const ok = await ask("Use the cloud model?", [h("p", {}, "For each sender, the name and address, a few subject lines and Gmail's short previews are sent to the cloud provider. Full emails and attachments are never sent."),
-      h("p", { class: "muted small" }, "The local model keeps everything on this machine. You're asked once per session.")], "Send and classify");
-    if (!ok) return;
-    sessionStorage.setItem("gc-cloud-ok", "1");
-  }
+  if (backend === "cloud" && !(await cloudOk("For each sender, the name and address, a few subject lines and Gmail's short previews are sent to the cloud provider."))) return;
   const senders = S.selected.size ? [...S.selected] : null;
   const r = await runJob(api("ai/classify", { backend, confirm_cloud: backend === "cloud", senders, min_count: 2, limit: 60 }));
   if (r) toast(`AI labelled ${r.classified} senders` + (r.failed.length ? `, ${r.failed.length} failed` : ""));
 }
 
 const AI = { def: "local" };
-async function openAiSettings() {
+// a field the server fixes (environment variables of a hosted copy): shown, read-only, "set by the server"
+function aiLocked(...names) {
+  const locked = (S.aiSettings && S.aiSettings.locked_by_env) || [];
+  return names.some((n) => locked.some((x) => x === n || x.replace(/[._]/g, "") === n.replace(/[._]/g, "")));
+}
+function lockField(el, on) {
+  if (!el) return;
+  if (el.tagName === "SELECT") el.disabled = on; else el.readOnly = on;
+  el.classList.toggle("locked", on);
+  el.title = on ? "Set by the server" : "";
+  const lab = el.closest("label");
+  if (lab) {
+    let tag = lab.querySelector(".lock-note");
+    if (on && !tag) lab.append(tag = h("span", { class: "lock-note" }, icon("shield"), "set by the server"));
+    if (!on && tag) tag.remove();
+  }
+}
+async function openAiSettings(opts = {}) {
   let s;
   try { s = await api("ai/settings"); } catch (e) { return toast(e.message); }
   S.aiSettings = s;
@@ -624,41 +725,84 @@ async function openAiSettings() {
   cp.replaceChildren(...Object.keys(s.presets.cloud).map((k) => h("option", { value: k }, k)));
   lp.value = s.local.preset; $("#ai-l-url").value = s.local.base_url || "";
   cp.value = s.cloud.provider; $("#ai-c-url").value = s.cloud.base_url || ""; $("#ai-c-model").value = s.cloud.model || "";
-  $("#ai-l-res").textContent = ""; $("#ai-c-res").textContent = "";
+  $("#ai-l-res").textContent = ""; fill($("#ai-c-res"));
+  lockField($("#ai-l-url"), aiLocked("local.base_url", "LLM_BASE_URL"));
+  lockField($("#ai-l-model"), aiLocked("local.model", "LLM_MODEL"));
+  lockField($("#ai-c-url"), aiLocked("cloud.base_url", "LLM_CLOUD_URL"));
+  lockField($("#ai-c-model"), aiLocked("cloud.model", "LLM_CLOUD_MODEL"));
+  lockField(cp, aiLocked("cloud.provider") || (aiLocked("cloud.base_url") && aiLocked("cloud.model")));
   renderKeyBox(s.cloud);
   renderAiDefault();
+  const hosted = !!(S.status && S.status.hosted);  // the server's settings: shown, never changed
+  $("#ai-save").classList.toggle("hidden", hosted);
+  if (hosted) {
+    for (const el of $$("#ai-dlg input, #ai-dlg select, #ai-dlg fieldset button, #ai-default button")) el.disabled = true;
+    for (const el of $$("#ai-c-keybox")) el.classList.add("hidden");
+    $("#ai-default-note").textContent = "AI settings are fixed on the hosted app: it uses the cloud model, with a daily limit per visitor.";
+  }
   const dlg = $("#ai-dlg");
   if (!dlg.open) dlg.showModal();
+  if (opts.cloud) {  // came from "Cloud" in the sidebar: straight to the key
+    $("#ai-cloud-box").scrollIntoView({ block: "nearest" });
+    const k = $("#ai-c-key");
+    if (k) k.focus();
+  }
   await loadLocalModels(s.local.model);
 }
 function renderAiDefault() {
-  const keySet = S.aiSettings && S.aiSettings.cloud.key_set;
-  if (AI.def === "cloud" && !keySet) AI.def = "local";
+  const locked = aiLocked("default_backend", "LLM_BACKEND");
   for (const b of $$("#ai-default button")) {
     b.classList.toggle("on", b.dataset.b === AI.def);
-    b.disabled = b.dataset.b === "cloud" && !keySet;
-    b.title = b.disabled ? "Save a cloud API key first" : "";
+    b.setAttribute("aria-checked", String(b.dataset.b === AI.def));
+    b.disabled = locked;
+    b.title = locked ? "Set by the server" : "";
   }
+  const keySet = S.aiSettings && S.aiSettings.cloud.key_set;
+  const typed = $("#ai-c-key") && $("#ai-c-key").value.trim();
+  $("#ai-default-note").textContent = locked ? `Set by the server: ${AI.def === "cloud" ? "Cloud" : "Local"}.`
+    : AI.def === "cloud" && !keySet && !typed ? "Paste the cloud API key above first." : AI.def === "cloud" ? "AI features use the cloud model unless you pick Local in the sidebar."
+      : "AI features use the local model. You can still pick Cloud for one tab from the sidebar.";
+  $("#ai-default-note").classList.toggle("warn-txt", AI.def === "cloud" && !keySet && !typed && !locked);
 }
 function renderKeyBox(cloud) {
   const box = $("#ai-c-keybox");
+  if (aiLocked("cloud_key", "cloud.key", "key", "LLM_CLOUD_KEY", "LLM_CLOUD_KEY_FILE")) {
+    return box.replaceChildren(h("div", { class: "keyline" }, icon("shield"), cloud.key_set ? "Key set by the server" : "No key: the server sets it", h("span", { class: "lock-note" }, "set by the server")));
+  }
   const entry = () => {
-    // a password field, never pre-filled: the saved key is never sent back to the page
-    const inp = h("input", { type: "password", id: "ai-c-key", placeholder: cloud.key_set ? "Paste the new key" : "Paste the API key", autocomplete: "off", spellcheck: "false", "aria-label": "Cloud API key" });
-    const save = h("button", { class: "btn sm", type: "button", onclick: async () => {
-      try { S.aiSettings = await api("ai/key", { key: inp.value }); inp.value = ""; renderKeyBox(S.aiSettings.cloud); renderAiDefault(); toast("API key saved"); refreshStatus(); }
-      catch (e) { toast(e.message); }
-    } }, "Save key");
-    return h("label", {}, "API key", h("div", { class: "keyline" }, inp, save));
+    // write-only: a password field, never pre-filled; the saved key is never sent back to the page
+    const inp = h("input", { type: "password", id: "ai-c-key", placeholder: cloud.key_set ? "Paste the new key" : "Paste the API key", autocomplete: "off", spellcheck: "false",
+      "aria-label": "Cloud API key", oninput: renderAiDefault });
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveTypedKey(true); } });
+    const save = h("button", { class: "btn sm", type: "button", id: "ai-c-keysave", onclick: () => saveTypedKey(true) }, "Save key");
+    return h("label", {}, "API key", h("div", { class: "keyline" }, inp, save),
+      h("span", { class: "muted small" }, "Saved on this machine only (readable just by you), never shown again. Saving it doesn't change your default."));
   };
   if (!cloud.key_set) return box.replaceChildren(entry());
   box.replaceChildren(h("div", { class: "keyline" }, icon("check"), "Key saved ", h("code", {}, cloud.key_hint),
     h("span", { class: "spacer" }),
-    h("button", { class: "btn sm", type: "button", onclick: () => box.replaceChildren(entry()) }, "Replace"),
+    h("button", { class: "btn sm", type: "button", onclick: () => { box.replaceChildren(entry()); $("#ai-c-key").focus(); } }, "Replace"),
     h("button", { class: "btn sm danger", type: "button", onclick: async () => {
       try { S.aiSettings = await api("ai/key", { remove: true }); renderKeyBox(S.aiSettings.cloud); renderAiDefault(); toast("API key removed"); refreshStatus(); }
       catch (e) { toast(e.message); }
     } }, "Remove")));
+}
+// the key typed in the box, if any, saved on its own (the default backend is left as it is)
+async function saveTypedKey(announce = false) {
+  const inp = $("#ai-c-key");
+  const key = inp ? inp.value.trim() : "";
+  if (!key) { if (announce) { toast("Paste the API key first"); if (inp) inp.focus(); } return !announce; }
+  try {
+    const def = AI.def;
+    S.aiSettings = await api("ai/key", { key });
+    inp.value = "";
+    AI.def = def;  // unchanged: what's picked in the dialog stays picked, and nothing is saved as the default here
+    renderKeyBox(S.aiSettings.cloud);
+    renderAiDefault();
+    if (announce) toast("API key saved");
+    await refreshStatus();
+    return true;
+  } catch (e) { toast(e.message); return false; }
 }
 async function loadLocalModels(current) {
   const sel = $("#ai-l-model");
@@ -670,16 +814,29 @@ async function loadLocalModels(current) {
     ...names.map((n) => h("option", { value: n }, n)));
   sel.value = current || "";
 }
-function aiForm() {
-  const cloud = { provider: $("#ai-c-provider").value };
-  if ($("#ai-c-url").value.trim()) cloud.base_url = $("#ai-c-url").value.trim();
-  if ($("#ai-c-model").value.trim()) cloud.model = $("#ai-c-model").value.trim();
-  return { default_backend: AI.def, local: { preset: $("#ai-l-preset").value, base_url: $("#ai-l-url").value.trim(), model: $("#ai-l-model").value }, cloud };
+// the settings to save; withDefault: false for a Test (testing never changes the default)
+function aiForm(withDefault = true) {
+  const cloud = aiLocked("cloud.provider") ? {} : { provider: $("#ai-c-provider").value };
+  if (!aiLocked("cloud.base_url", "LLM_CLOUD_URL") && $("#ai-c-url").value.trim()) cloud.base_url = $("#ai-c-url").value.trim();
+  if (!aiLocked("cloud.model", "LLM_CLOUD_MODEL") && $("#ai-c-model").value.trim()) cloud.model = $("#ai-c-model").value.trim();
+  const local = { preset: $("#ai-l-preset").value };
+  if (!aiLocked("local.base_url", "LLM_BASE_URL")) local.base_url = $("#ai-l-url").value.trim();
+  if (!aiLocked("local.model", "LLM_MODEL")) local.model = $("#ai-l-model").value;
+  const out = { local, cloud };
+  if (withDefault && !aiLocked("default_backend", "LLM_BACKEND")) out.default_backend = AI.def;
+  return out;
 }
-async function saveAi(quiet) {
+async function saveAi(quiet, withDefault = true) {
+  if (!(await saveTypedKey())) return false;
+  if (withDefault && AI.def === "cloud" && !S.aiSettings.cloud.key_set && !aiLocked("default_backend", "LLM_BACKEND")) {
+    toast("Paste and save the cloud API key first, or keep Local as the default");
+    const k = $("#ai-c-key");
+    if (k) k.focus();
+    return false;
+  }
   try {
-    S.aiSettings = await api("ai/settings", aiForm());
-    S.ai = S.aiSettings.default_backend;
+    S.aiSettings = await api("ai/settings", aiForm(withDefault));
+    if (withDefault) { S.ai = S.aiSettings.default_backend; sessionStorage.removeItem("gc-ai"); }
     if (!quiet) toast("AI settings saved");
     await refreshStatus();
     return true;
@@ -689,10 +846,12 @@ async function testAi(backend) {
   const out = $(backend === "local" ? "#ai-l-res" : "#ai-c-res");
   out.className = "small muted";
   out.textContent = "Testing…";
-  if (!(await saveAi(true))) { out.textContent = ""; return; }
+  if (!(await saveAi(true, false))) { out.textContent = ""; return; }
   const r = await api("ai/test", { backend }).catch((e) => ({ ok: false, error: e.message }));
   out.className = "small " + (r.ok ? "res-ok" : "res-bad");
-  out.textContent = r.ok ? `Works: ${r.model} answered in ${fmtN(r.latency_ms)} ms` : r.error;
+  fill(out, r.ok ? `Works: ${r.model} answered in ${fmtN(r.latency_ms)} ms` : r.error,
+    r.ok && backend === "cloud" && AI.def !== "cloud" && !aiLocked("default_backend", "LLM_BACKEND")
+      ? [" · ", h("button", { class: "linkish", type: "button", id: "ai-make-default", onclick: () => { AI.def = "cloud"; renderAiDefault(); out.lastChild.remove(); toast("Cloud picked as the default: press Save to keep it"); } }, "Make cloud the default")] : null);
 }
 
 // ---------- organize ----------
@@ -751,10 +910,20 @@ async function loadStructure() {
         h("span", { class: "muted small" }, plural(f.count, "email")), learnt ? pill("history", "Learnt from your filing") : null,
         h("label", { class: "switch sm", title: "A rule and a Gmail filter per sender: new mail is filed here as it arrives" },
           h("input", { type: "checkbox", class: "st-auto", role: "switch", checked: $("#st-filters").checked }), h("span", { class: "track-sw", "aria-hidden": "true" }), "Auto-file")),
-      h("div", { class: "st-senders" }, f.senders.map((s) => h("label", { class: "check" },
-        h("input", { type: "checkbox", checked: true, "data-sender": s.address }),
-        h("span", { class: "st-who" }, h("span", {}, `${s.name || s.address} `, h("span", { class: "muted small" }, `(${fmtN(s.count)})`), " ", sourcePill(s.source)),
-          h("span", { class: "st-why" }, s.reason))))));
+      h("div", { class: "st-senders" }, f.senders.map((s) => {
+        const slot = h("div", { class: "st-more-slot" });
+        const more = h("button", { class: "icon-btn st-more", type: "button", "aria-expanded": "false", title: "More about this sender", "aria-label": "More about " + s.address,
+          onclick: () => {
+            const open = more.getAttribute("aria-expanded") !== "true";
+            more.setAttribute("aria-expanded", String(open));
+            more.classList.toggle("open", open);
+            open ? fill(slot, senderDetailBox(s.address)) : slot.replaceChildren();
+          } }, icon("chevron"));
+        return h("div", { class: "st-s" }, h("div", { class: "st-s-row" }, h("label", { class: "check" },
+          h("input", { type: "checkbox", checked: true, "data-sender": s.address }),
+          h("span", { class: "st-who" }, h("span", {}, `${s.name || s.address} `, h("span", { class: "muted small" }, `(${fmtN(s.count)})`), " ", sourcePill(s.source)),
+            h("span", { class: "st-why" }, s.reason))), more), slot);
+      })));
   }));
   $("#st-actions").classList.remove("hidden");
   stCount();
@@ -983,11 +1152,12 @@ function winCard(w) {
   return h("div", { class: "win", "data-win": w.id },
     h("div", { class: "win-row" },
       h("span", { class: "win-ic " + tone }, icon(ic)),
-      h("div", { class: "win-main" }, h("h3", {}, w.title), h("p", {}, w.detail)),
+      h("div", { class: "win-main" }, h("h3", {}, h("button", { class: "linkish win-title", type: "button", title: "Details: senders, unsubscribe links, a sample", onclick: () => openWinDetail(w) }, w.title)), h("p", {}, w.detail)),
       h("div", { class: "win-nums" }, h("div", { class: "v" }, w.bytes ? fmtSize(w.bytes) : fmtN(w.messages)),
         h("div", { class: "k" }, w.bytes ? `to free · ${plural(w.messages, "email")}` : (w.messages === 1 ? "email" : "emails"))),
       h("div", { class: "win-acts" },
         h("button", { class: "btn primary", type: "button", onclick: () => reviewWin(w) }, w.action ? "Review" : "Show me"),
+        w.tidy ? null : h("button", { class: "btn win-details", type: "button", onclick: () => openWinDetail(w) }, icon("eye"), "Details"),
         n ? h("button", { class: "btn ghost win-toggle", type: "button", "aria-expanded": String(open), onclick: () => toggleWin(w.id) },
           h("span", {}, winCount(w, out)), icon("chevron")) : null,
         WIN_SPEC[w.id] && w.action ? ib("eye", "View these emails in Filter", () => openFilter(WIN_SPEC[w.id])) : null)),
@@ -1029,11 +1199,12 @@ function showTab(name) {
 function reviewWin(w) {
   if (w.tidy) { showTab("organize"); return loadMerges().then(() => $("#tidy-panel").scrollIntoView({ behavior: "smooth", block: "start" })); }
   if (!w.action) return WIN_SPEC[w.id] ? openFilter(WIN_SPEC[w.id], "size_desc") : showTab("largest");
-  if (w.action.query) return planApply({ kind: w.action.kind, target: { query: w.action.query }, label: w.action.label || null });
+  if (w.action.query) return planApply({ kind: w.action.kind, target: { query: w.action.query }, label: w.action.label || null, include: [...(S.winInc.get(w.id) || [])] });
   const out = S.winOut.get(w.id) || new Set();
   const senders = w.action.senders.filter((s) => !out.has(s));
   if (!senders.length) return toast("Every sender is unticked: tick at least one");
-  planApply({ kind: w.action.kind, target: { senders }, label: w.action.label || null }, { unsubscribe: w.unsubscribe ? senders : null });
+  const include = [...(S.winInc.get(w.id) || [])];
+  planApply({ kind: w.action.kind, target: { senders }, label: w.action.label || null, include }, { unsubscribe: w.unsubscribe ? senders : null });
 }
 function bars(el, rows, label, value, fmt = fmtSize) {
   const max = Math.max(1, ...rows.map(value));
@@ -1411,7 +1582,7 @@ function moreMenu(f) {
     const item = (ic, text, fn, cls = "") => h("button", { type: "button", role: "menuitem", class: cls, onclick: () => { closeFolderMenu(); fn(); } }, icon(ic), text);
     openMenu = h("div", { class: "menu fd-menu", role: "menu" },
       item("spark", "Organize this folder", () => openFolderPanel(f)),
-      item("external", "Open in Gmail", () => window.open(f.gmail_url, "_blank", "noopener,noreferrer")),
+      item("external", "Open in Gmail", () => openSafe(f.gmail_url)),
       item("eye", "Show emails", () => openFilter({ label_ids: [f.id] })),
       item("plus", "New sub-folder", () => newFolder(f.name + "/")),
       item("move", "Move into…", () => moveFolderInto(f)),
@@ -1734,7 +1905,8 @@ async function loadRuleSuggestions() {
   const box = $("#rs-list");
   if (!S.rs.list.length) fill(box, Array.from({ length: 2 }, () => h("div", { class: "skel skel-card" })));
   let r;
-  try { r = await api("suggestions/rules?ai=" + (S.rs.ai ? 1 : 0)); }
+  if (S.rs.ai && !(await aiReady("Statistics about your top senders (names, addresses, counts, how often you open them, folders) are sent to the cloud provider. Never emails."))) { S.rs.ai = false; const t = $("#rs-ai"); if (t) t.checked = false; }
+  try { r = await api("suggestions/rules?ai=" + (S.rs.ai ? 1 : 0) + (S.rs.ai && S.ai ? "&backend=" + S.ai : "")); }
   catch (e) { return fill(box, h("p", { class: "muted small" }, e.message)); }
   S.rs.list = r.suggestions || [];
   $("#rs-backend").textContent = r.ai ? "Using: " + r.backend_label : "";
@@ -1901,7 +2073,15 @@ function renderSafeButton() {
 }
 
 // ---------- the command bar ----------
-const CMD_KIND = { archive: "Archive", trash: "Move to Trash", move: "Move", label: "Label", read: "Mark read", unsubscribe: "Unsubscribe", filter: "Show emails", show: "Show emails" };
+const CMD_KIND = { archive: "Archive", trash: "Move to Trash", move: "Move", label: "Label", read: "Mark read", unsubscribe: "Unsubscribe", filter: "Show emails", show: "Show emails",
+  create_folder: "Create folder", rename_folder: "Rename folder", delete_folder: "Delete folder", merge_folders: "Merge folders", mark_unread: "Mark unread",
+  star: "Star", unstar: "Unstar", retention: "Clean-up rule", protect: "Protect", plan: "Several steps", rule: "New rule" };
+const STEP_ICON = { create_folder: "plus", rename_folder: "folder", delete_folder: "trash", merge_folders: "folders", mark_unread: "mail", star: "bookmark", unstar: "bookmark",
+  retention: "timer", protect: "shield", rule: "bolt" };
+// the plain actions keep the full preview dialog; everything else (folders, stars, several steps, …) is previewed step by step in the bar
+const FOLDERISH = new Set(["create_folder", "rename_folder", "delete_folder", "merge_folders", "protect", "retention", "rule"]);
+const CLASSIC = new Set(["archive", "trash", "move", "label", "read"]);
+const CMD_EXAMPLES = ["Make a Shopping folder and move Amazon, Flipkart there", "Trash promotions older than 6 months", "Mark everything from LinkedIn read", "Merge Travel and Trips"];
 function openCommand() {
   const dlg = $("#cmd-dlg");
   if (document.querySelector("dialog[open]") && !dlg.open) return;
@@ -1911,10 +2091,9 @@ function openCommand() {
   $("#cmd-input").select();
 }
 function cmdHelp() {
-  const ex = ["archive LinkedIn emails older than 3 months", "always move bank statements to Finance", "trash promotions older than a year", "show unread mail from GitHub"];
   return h("div", { class: "cmd-help" }, h("div", { class: "muted small" }, "Try:"),
-    h("ul", {}, ex.map((t) => h("li", {}, h("button", { class: "linkish", type: "button", onclick: () => { $("#cmd-input").value = t; runCommand(); } }, t)))),
-    h("div", { class: "muted small" }, "Nothing changes until you confirm the preview. Opens with / or Ctrl+K anywhere."));
+    h("div", { class: "cmd-chips" }, CMD_EXAMPLES.map((t) => h("button", { class: "chip cmd-chip", type: "button", onclick: () => { $("#cmd-input").value = t; runCommand(); } }, t))),
+    h("div", { class: "muted small" }, "It can file, archive, trash, star, mark read or unread, create, rename, merge and delete folders, set up rules and clean-ups, several steps at once. Nothing changes until you confirm the preview. Opens with / or Ctrl+K anywhere."));
 }
 async function runCommand() {
   const text = $("#cmd-input").value.trim();
@@ -1922,7 +2101,8 @@ async function runCommand() {
   const res = $("#cmd-res");
   fill(res, h("div", { class: "cmd-card" }, h("span", { class: "skel w60" }), h("p", {}), h("span", { class: "skel w40" })));
   let r;
-  try { r = await api("nl/command", { text }); }
+  if (!(await aiReady("Your command, your folder names and a short list of your top senders are sent to the cloud provider to work out what you mean."))) return fill(res, cmdHelp());
+  try { r = await api("nl/command", { text, backend: aiChoice() }); }
   catch (e) { S.cmd = null; return fill(res, h("div", { class: "cmd-err" }, icon("info"), h("div", {}, h("b", {}, "Hmm, that didn't work"), h("p", {}, e.message), h("p", { class: "muted small" }, "Try rephrasing, e.g. “archive emails from news@example.com older than 30 days”.")))); }
   S.cmd = { ...r, text };
   renderCommand(r);
@@ -1932,7 +2112,9 @@ function unsureList(u) {
   if (u === true) return ["I'm not completely sure I understood: check the preview."];
   return [u].flat().filter(Boolean).map(String);
 }
+const isClassic = (r) => !r.rule && (CLASSIC.has(r.kind) || r.kind === "filter" || r.kind === "show");
 function renderCommand(r) {
+  if (!isClassic(r) && !r.rule) return renderSteps(r);
   const unsure = unsureList(r.unsure);
   const isRule = !!r.rule;
   const kind = isRule ? "New rule" : CMD_KIND[r.kind] || r.kind || "Action";
@@ -1961,6 +2143,77 @@ async function doCommand(r) {
   planApply({ kind: r.kind, target: t, label: r.label || null, ...(r.source ? { source: r.source } : {}) });
 }
 
+// several steps (or a folder / star / clean-up command): every step previewed with its numbers, then one "Do it"
+const cmdFoot = (r, ...btns) => h("div", { class: "cmd-foot" }, h("span", { class: "muted small" }, [r.backend_label, r.note].filter(Boolean).join(" · ")), h("span", { class: "spacer" }), ...btns);
+async function renderSteps(r) {
+  const unsure = unsureList(r.unsure);
+  const head = [h("div", { class: "cmd-k" }, icon(r.kind === "plan" ? "cards" : STEP_ICON[r.kind] || KIND_ICON[r.kind] || "spark"), CMD_KIND[r.kind] || r.kind),
+    h("p", { class: "cmd-expl" }, r.explanation || ""),
+    unsure.length ? h("ul", { class: "cmd-unsure" }, unsure.map((u) => h("li", {}, icon("info"), h("span", {}, u)))) : null];
+  const box = h("div", { class: "cmd-steps" }, h("span", { class: "skel w60" }), h("span", { class: "skel w40" }));
+  fill($("#cmd-res"), h("div", { class: "cmd-card" }, ...head, box, h("div", { id: "cmd-foot-slot" })));
+  let pv;
+  try { pv = await api("nl/preview", { cmd_id: r.cmd_id }); }
+  catch (e) { return fill(box, h("div", { class: "cmd-err" }, icon("info"), h("div", {}, h("b", {}, "Couldn't preview that"), h("p", {}, e.message)))); }
+  if (S.cmd && S.cmd.cmd_id !== r.cmd_id) return;  // a newer command replaced this one
+  const steps = pv.steps || [];
+  fill(box, h("ol", { class: "cmd-step-list" }, steps.map((st, i) => stepCard(st, i))));
+  const runnable = steps.some((st) => st.kind !== "unsubscribe");
+  const go = runnable ? h("button", { class: "btn " + (pv.danger ? "danger" : "primary"), type: "button", id: "cmd-do", onclick: () => doSteps(r, pv) },
+    pv.danger ? "Yes, do it" : "Do it", pv.total ? h("small", { class: "cmd-do-n" }, " · " + plural(pv.total, "email")) : null) : null;
+  fill($("#cmd-foot-slot"), pv.danger && runnable ? h("p", { class: "cmd-danger" }, icon("info"),
+    h("span", {}, steps.some((st) => st.kind === "delete_folder") ? "This deletes a folder: its emails stay in All Mail, only the label goes. "
+      : pv.over_cap ? `This changes ${plural(pv.total, "email")}, more than ${fmtN(pv.cap)} at once. ` : "This is a big change. ",
+      "Most steps can be undone from History.")) : null,
+    cmdFoot(r, h("button", { class: "btn ghost", type: "button", onclick: () => $("#cmd-dlg").close() }, "Cancel"), go));
+}
+function stepCard(st, i) {
+  const samples = (st.samples || []).slice(0, 3);
+  const left = Object.entries(st.left_alone || {}).map(([why, v]) => [why, typeof v === "object" && v ? v.count ?? 0 : v]).filter(([, n]) => n);
+  const links = (st.links || []).filter((l) => l.url || l.mailto);
+  return h("li", { class: "cmd-step" + (st.danger ? " danger" : ""), "data-kind": st.kind },
+    h("div", { class: "cmd-step-head" }, h("span", { class: "cmd-step-n" }, String(i + 1)), icon(STEP_ICON[st.kind] || KIND_ICON[st.kind] || "spark"),
+      h("b", {}, st.summary || CMD_KIND[st.kind] || st.kind), h("span", { class: "spacer" }),
+      st.count != null && st.kind !== "unsubscribe" && !(FOLDERISH.has(st.kind) && !st.count) ? h("span", { class: "cmd-step-count" }, plural(st.count, "email"), st.bytes ? " · " + fmtSize(st.bytes) : "") : null),
+    samples.length ? h("ul", { class: "cmd-step-samples" }, samples.map((m) => h("li", {}, typeof m === "string" ? m : [m.subject || "(no subject)", m.from_addr ? h("span", { class: "muted" }, " · " + m.from_addr) : null]))) : null,
+    left.length ? h("div", { class: "muted small" }, icon("shield"), " Left alone: " + left.map(([w, n]) => `${fmtN(n)} ${w}`).join(", ")) : null,
+    st.kind === "unsubscribe" ? h("div", { class: "cmd-unsub" }, h("span", { class: "muted small" }, links.length ? "Click to unsubscribe on their side (nothing is sent for you):" : "No unsubscribe link found for these senders."),
+      links.length ? h("ul", {}, links.map((l) => h("li", {}, h("span", {}, l.sender + " "), unsubCell(l)))) : null) : null,
+    st.error ? h("div", { class: "res-bad small" }, st.error) : null);
+}
+async function doSteps(r, pv) {
+  const btn = $("#cmd-do");
+  if (btn) { btn.disabled = true; btn.textContent = "Working…"; }
+  const res = await runJob(api("nl/execute", { cmd_id: r.cmd_id, big: !!pv.over_cap }));
+  if (!res) { if (btn) { btn.disabled = false; btn.textContent = "Try again"; } return; }
+  const results = res.results || [];
+  const undoIds = (res.undo_ids || []).filter(Boolean);
+  const ok = results.filter((x) => x.ok).length;
+  fill($("#cmd-res"), h("div", { class: "cmd-card cmd-done" },
+    h("div", { class: "cmd-k" }, icon("check"), `Done: ${ok} of ${plural(results.length, "step")}`),
+    h("ol", { class: "cmd-step-list" }, results.map((x, i) => h("li", { class: "cmd-step " + (x.ok ? "ok" : "failed"), "data-kind": x.kind },
+      h("div", { class: "cmd-step-head" }, h("span", { class: "cmd-step-n" }, String(i + 1)), icon(x.ok ? "check" : "info"), h("span", {}, x.summary || CMD_KIND[x.kind] || x.kind)),
+      (x.unsubscribe || []).length ? h("ul", { class: "cmd-unsub" }, x.unsubscribe.map((l) => h("li", {}, h("span", {}, l.sender + " "), unsubCell(l)))) : null,
+      x.error && x.error !== x.summary ? h("div", { class: "res-bad small" }, x.error) : null))),
+    cmdFoot(r, undoIds.length ? h("button", { class: "btn", type: "button", id: "cmd-undo", onclick: () => undoSteps(undoIds) }, icon("undo"), "Undo all") : null,
+      h("button", { class: "btn primary", type: "button", onclick: () => $("#cmd-dlg").close() }, "Close"))));
+  S.cmd = null;
+  toast(`Done: ${ok} of ${plural(results.length, "step")}`, undoIds.length ? { label: "Undo", fn: () => undoSteps(undoIds) } : null);
+  refreshAll().catch(() => {});
+}
+async function undoSteps(ids) {
+  const b = $("#cmd-undo");
+  if (b) b.disabled = true;
+  let n = 0;
+  for (const id of [...ids].reverse()) {  // newest first
+    const r = await runJob(api("undo", { action_id: id }));
+    if (r) n += 1;
+  }
+  toast(`Undid ${plural(n, "step")}`);
+  if (b) b.textContent = "Undone";
+  refreshAll().catch(() => {});
+}
+
 // ---------- filter: describe it ----------
 async function describeFilter() {
   const text = $("#fl-describe").value.trim();
@@ -1969,7 +2222,8 @@ async function describeFilter() {
   out.classList.remove("hidden");
   fill(out, h("span", { class: "skel w60" }));
   let r;
-  try { r = await api("nl/filter", { text }); }
+  if (!(await aiReady("Your description and your folder names are sent to the cloud provider to fill in the filter."))) return fill(out);
+  try { r = await api("nl/filter", { text, backend: aiChoice() }); }
   catch (e) { return fill(out, h("span", { class: "res-bad" }, e.message)); }
   writeSpec(r.spec || {});
   filterChanged(0);
@@ -1980,9 +2234,9 @@ async function describeFilter() {
 
 // ---------- triage: one sender at a time ----------
 S.tg = { queue: [], i: 0, total: 0, hist: [], pending: null, loaded: false };
-const TG_KEYS = { k: "keep", a: "archive", u: "unsubscribe", m: "move", t: "trash", s: "skip" };
-const TG_DEFAULT = [["keep", "Keep"], ["archive", "Archive"], ["unsubscribe", "Unsubscribe"], ["move", "Move"], ["trash", "Trash"], ["skip", "Skip"]];
-const TG_ICON = { keep: "check", archive: "archive", unsubscribe: "bell-off", move: "move", trash: "trash", skip: "chevron" };
+const TG_KEYS = { k: "keep", a: "archive", u: "unsubscribe", m: "move", n: "new", t: "trash", s: "skip" };
+const TG_DEFAULT = [["keep", "Keep"], ["archive", "Archive"], ["unsubscribe", "Unsubscribe"], ["move", "Move"], ["new", "New folder…"], ["trash", "Trash"], ["skip", "Skip"]];
+const TG_ICON = { keep: "check", archive: "archive", unsubscribe: "bell-off", move: "move", new: "plus", trash: "trash", skip: "chevron" };
 async function loadTriage() {
   fill($("#tg-card"), h("div", { class: "skel skel-card tg-skel" }));
   let r;
@@ -1991,9 +2245,9 @@ async function loadTriage() {
   Object.assign(S.tg, { queue: r.queue || [], i: 0, total: (r.queue || []).length, remaining: r.remaining, hist: [], pending: null, loaded: true });
   renderTriage();
 }
-const TG_LETTER = { k: "keep", a: "archive", u: "unsubscribe", m: "move", t: "trash", s: "skip" };
+const TG_LETTER = { k: "keep", a: "archive", u: "unsubscribe", m: "move", n: "new", t: "trash", s: "skip" };
 // an option's decision ("archive"), whether it's given as a decision or a shortcut letter
-const tgKey = (x) => { const k = (typeof x === "string" ? x : x && (x.decision || x.key || x.kind)) || ""; return TG_LETTER[k] || k; };
+const tgKey = (x) => { if (x && typeof x === "object" && (x.new_folder || x.key === "n")) return "new"; const k = (typeof x === "string" ? x : x && (x.decision || x.key || x.kind)) || ""; return TG_LETTER[k] || k; };
 // the decision a suggestion amounts to: its action's kind, or "move" for a filing rule
 function tgSuggested(s) {
   const g = s.suggestion;
@@ -2005,6 +2259,10 @@ function tgSuggested(s) {
 }
 function tgOptions(s) {
   const opts = (s.options && s.options.length ? s.options : TG_DEFAULT.map(([key, label]) => ({ key, label }))).map((o) => ({ ...o, key: tgKey(o) }));
+  if (!opts.some((o) => o.key === "new")) {
+    const at = opts.findIndex((o) => o.key === "trash");
+    opts.splice(at < 0 ? opts.length : at, 0, { key: "new", label: "New folder…", new_folder: true });
+  }
   if (!opts.some((o) => o.key === "skip")) opts.push({ key: "skip", label: "Skip" });
   return opts;
 }
@@ -2031,6 +2289,7 @@ function renderTriage() {
         s.newest ? h("div", {}, h("b", {}, fmtDate(s.newest)), h("span", {}, "latest")) : null)),
     subjects.length ? h("ul", { class: "tg-subjects" }, subjects.map((x) => h("li", {}, typeof x === "string" ? x : x.subject || ""))) : null,
     ai ? h("div", { class: "tg-ai" }, icon("spark"), h("span", {}, ai)) : null,
+    tgMore(s),
     sug || sugTitle ? h("div", { class: "tg-sug" }, icon("spark"), "Suggested: ", h("b", {}, sugTitle || (opts.find((o) => o.key === sug) || {}).label || sug), why ? h("span", { class: "muted" }, " — " + why) : null) : null,
     h("div", { class: "tg-btns" }, opts.map((o) => h("button", { class: "btn tg-btn" + (o.key === sug ? " suggested" : "") + (o.key === "trash" ? " danger" : ""), type: "button", "data-key": o.key,
       onclick: () => triageDecide(o.key) }, icon(TG_ICON[o.key] || "spark"), h("span", {}, o.label || o.key), shortcut(o.key) ? h("kbd", {}, shortcut(o.key).toUpperCase()) : null))),
@@ -2049,37 +2308,112 @@ async function triageDecide(key) {
     t.busy = false;
     const u = r.unsubscribe || {};
     if (u.method === "one-click") toast(u.ok ? `Unsubscribed from ${s.name || s.sender}` : "Their unsubscribe service failed; try their link");
-    else if (u.url || u.mailto) toast("This one needs a step on their side", { label: "Open their page", fn: () => window.open(u.url || u.mailto, "_blank", "noopener,noreferrer") });
+    else if (u.url || u.mailto) toast("This one needs a step on their side", { label: "Open their page", fn: () => openSafe(u.url || u.mailto) });
     return triageNext(s, key, null);
   }
+  if (key === "new") return triageNewFolder(s, opt);
   // archive / trash / move: a compact preview right in the card
   const a = opt.action || {};
   const g = s.suggestion && typeof s.suggestion === "object" ? s.suggestion : {};
-  let label = a.label || opt.folder || (g.rule && g.rule.folder) || (g.action && g.action.label) || null;
-  if (key === "move" && !label) {
+  const label = a.label || opt.folder || (g.rule && g.rule.folder) || (g.action && g.action.label) || null;
+  if (key === "move") {
     await loadFolders().catch(() => {});
-    const to = h("input", { list: "folder-list", placeholder: "Folder", "aria-label": "Folder" });
-    if (!(await ask("Move to a folder", [h("label", {}, "Folder", to)], "Preview")) || !to.value.trim()) return;
-    label = to.value.trim();
+    if (!label) return triageFolderForm(s, { title: "Move to a folder", value: "", go: "Preview", onGo: (name) => triagePreview(s, key, a, name) });
   }
+  return triagePreview(s, key, a, label);
+}
+// the folder picker inside the card: any existing folder (type to search), or a new name
+// "More about this sender": the numbers, unsubscribe link, folders and recent emails, opened in place
+function tgMore(s) {
+  const slot = h("div", { class: "tg-more-slot" });
+  const btn = h("button", { class: "linkish small tg-more", type: "button", "aria-expanded": "false", onclick: () => {
+    const open = btn.getAttribute("aria-expanded") !== "true";
+    btn.setAttribute("aria-expanded", String(open));
+    btn.lastChild.textContent = open ? "Less about this sender" : "More about this sender";
+    open ? fill(slot, senderDetailBox(s.sender)) : slot.replaceChildren();
+  } }, icon("info"), h("span", {}, "More about this sender"));
+  return h("div", { class: "tg-more-wrap" }, btn, slot);
+}
+function triageFolderForm(s, { title, value, go, hint, rule, onGo }) {
+  const t = S.tg;
+  const inp = h("input", { id: "tg-folder", list: "folder-list", value: value || "", placeholder: "Folder, e.g. Shopping/Amazon", "aria-label": "Folder", autocomplete: "off" });
+  const box = rule ? h("input", { type: "checkbox", id: "tg-rule", checked: true }) : null;
+  const submit = () => { const name = inp.value.trim().replace(/^\/+|\/+$/g, ""); if (!name) return inp.focus(); onGo(name, box ? box.checked : false); };
+  inp.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); submit(); }
+    if (e.key === "Escape") { e.preventDefault(); triageCancel(); }
+  };
+  t.pending = { form: true, s };
+  fill($("#tg-confirm"), h("div", { class: "tg-confirm tg-form" },
+    h("div", { class: "tg-form-main" }, h("b", {}, title),
+      h("div", { class: "tg-form-row" }, inp, h("button", { class: "btn sm primary", type: "button", id: "tg-form-go", onclick: submit }, go)),
+      box ? h("label", { class: "check small" }, box, "Also file future mail from them here") : null,
+      hint ? h("div", { class: "muted small" }, hint) : null),
+    h("button", { class: "btn sm ghost", type: "button", onclick: triageCancel }, "Cancel", h("kbd", {}, "Esc"))));
+  inp.focus();
+  inp.select();
+}
+function tgLeft(p) { return Object.entries(p.skipped || {}).filter(([, n]) => n).map(([why, n]) => `${fmtN(n)} ${why}`); }
+async function triagePreview(s, key, a, label) {
+  const t = S.tg;
   const body = { kind: a.kind || key, target: a.target ? planTarget(a.target) : { senders: [s.sender] }, label: key === "move" ? label : null, ...(a.source ? { source: a.source } : {}) };
   let p;
   try { p = await api("plan", body); } catch (e) { return toast(e.message); }
-  const left = Object.entries(p.skipped || {}).filter(([, n]) => n).map(([why, n]) => `${fmtN(n)} ${why}`);
+  const left = tgLeft(p);
   t.pending = { p, s, key };
+  const change = key === "move" ? h("button", { class: "linkish small", type: "button", id: "tg-change",
+    onclick: () => triageFolderForm(s, { title: "Move to a folder", value: label, go: "Preview", onGo: (name) => triagePreview(s, key, a, name) }) }, "change folder") : null;
   fill($("#tg-confirm"), h("div", { class: "tg-confirm" + (body.kind === "trash" ? " danger" : "") },
-    h("div", {}, h("b", {}, `${CMD_KIND[body.kind] || body.kind} ${plural(p.count, "email")}`), body.label ? ` to ${body.label}` : "", "?",
+    h("div", {}, h("b", {}, `${CMD_KIND[body.kind] || body.kind} ${plural(p.count, "email")}`), body.label ? [" to ", h("b", {}, body.label)] : "", "?", change ? [" ", change] : null,
       left.length ? h("div", { class: "muted small" }, icon("shield"), " Left alone: " + left.join(", ")) : null),
     h("span", { class: "spacer" }),
     h("button", { class: "btn sm ghost", type: "button", onclick: triageCancel }, "Cancel", h("kbd", {}, "Esc")),
     h("button", { class: "btn sm " + (body.kind === "trash" ? "danger solid" : "primary"), type: "button", id: "tg-ok", onclick: triageConfirm, disabled: !p.count }, p.count ? "Confirm" : "Nothing to do", h("kbd", {}, "Enter"))));
   $("#tg-ok").focus();
 }
+// N: name a new folder (nested under an existing one if you like), move their inbox mail there, and file future mail too
+function tgFolderGuess(s, opt) {
+  if (opt && opt.suggested_name) return opt.suggested_name;
+  const g = s.suggestion && typeof s.suggestion === "object" ? s.suggestion : {};
+  const brand = (s.name || (s.domain || s.sender.split("@")[1] || "").split(".")[0] || "").replace(/[^\p{L}\p{N} &'-]/gu, "").trim();
+  const base = (g.rule && g.rule.folder) || "";
+  return base && brand && !base.toLowerCase().includes(brand.toLowerCase()) ? `${base}/${brand}` : base || brand;
+}
+async function triageNewFolder(s, opt) {
+  await loadFolders().catch(() => {});
+  triageFolderForm(s, { title: "New folder for " + (s.name || s.sender), value: tgFolderGuess(s, opt), go: "Preview", rule: true,
+    hint: "Type a name; pick an existing folder and add /Name to nest it.", onGo: (name, rule) => triageNewPreview(s, name, rule) });
+}
+async function triageNewPreview(s, name, rule) {
+  const t = S.tg;
+  let p;
+  try { p = await api("plan", { kind: "move", target: { senders: [s.sender] }, label: name }); } catch (e) { return toast(e.message); }
+  const exists = (S.folders || []).some((f) => f.name.toLowerCase() === name.toLowerCase());
+  const left = tgLeft(p);
+  t.pending = { s, key: "new", newFolder: { name, rule } };
+  fill($("#tg-confirm"), h("div", { class: "tg-confirm" },
+    h("div", {}, h("b", {}, `${exists ? "Move" : "Create"} `), exists ? "" : [h("b", {}, name), " and move "], h("b", {}, plural(p.count, "email")), exists ? [" to ", h("b", {}, name)] : " there", "?",
+      " ", h("button", { class: "linkish small", type: "button", onclick: () => triageFolderForm(s, { title: "New folder for " + (s.name || s.sender), value: name, go: "Preview", rule: true,
+        onGo: (n, r) => triageNewPreview(s, n, r) }) }, "change"),
+      rule ? h("div", { class: "muted small" }, icon("bolt"), " Future mail from them is filed there too (a rule and a Gmail filter).") : null,
+      left.length ? h("div", { class: "muted small" }, icon("shield"), " Left alone: " + left.join(", ")) : null),
+    h("span", { class: "spacer" }),
+    h("button", { class: "btn sm ghost", type: "button", onclick: triageCancel }, "Cancel", h("kbd", {}, "Esc")),
+    h("button", { class: "btn sm primary", type: "button", id: "tg-ok", onclick: triageConfirm, disabled: !p.count && !rule },
+      exists ? "Move" : "Create & move", h("kbd", {}, "Enter"))));
+  $("#tg-ok").focus();
+}
 function triageCancel() { S.tg.pending = null; const c = $("#tg-confirm"); if (c) c.replaceChildren(); }
 async function triageConfirm() {
   const pend = S.tg.pending;
-  if (!pend) return;
+  if (!pend || pend.form) return;
   S.tg.pending = null;
+  if (pend.newFolder) {  // the server makes the folder, moves the mail and (optionally) adds the rule, then records the decision
+    const { name, rule } = pend.newFolder;
+    const job = runJob(api("triage/new_folder", { sender: pend.s.sender, name, rule }));
+    job.then((r) => { if (r) { toast(`Moved ${pend.s.name || pend.s.sender} to ${r.folder || name}`, r.action_id ? { label: "Undo", fn: () => undo(r.action_id) } : null); loadFolders().catch(() => {}); } });
+    return triageNext(pend.s, "new", job);
+  }
   const job = runJob(api("apply", { plan_id: pend.p.plan_id }));  // runs in the background; the next card shows at once
   job.then((r) => { if (r) toast(`${CMD_KIND[pend.p.kind] || pend.p.kind}: ${plural(r.changed, "email")} from ${pend.s.name || pend.s.sender}`, r.action_id ? { label: "Undo", fn: () => undo(r.action_id) } : null); });
   triageRecord(pend.s, pend.key, job);
@@ -2110,6 +2444,7 @@ async function resetTriage() {
 function triageKeys(e) {
   if (S.tab !== "triage" || document.querySelector("dialog[open]") || e.ctrlKey || e.metaKey || e.altKey || inField(e.target)) return;
   if (S.tg.pending) {
+    if (S.tg.pending.form) { if (e.key === "Escape") { e.preventDefault(); triageCancel(); } return; }
     if (e.key === "Enter") { e.preventDefault(); triageConfirm(); }
     if (e.key === "Escape") { e.preventDefault(); triageCancel(); }
     return;
@@ -2183,6 +2518,136 @@ async function undoToday() {
   const r = await runJob(api("history/undo_today", {}));
   if (r) toast(r.description + (r.failed.length ? `; ${r.failed.length} couldn't be undone` : ""));
   refreshHistory();
+}
+
+// ---------- a sender's whole story: numbers, unsubscribe link, folders, recent emails (Senders, Triage, Organize, quick wins) ----------
+// opened share: the engine's 0–100 (or a 0–1 fraction)
+const pctOf = (v) => (v == null ? null : Math.round(v <= 1 && !Number.isInteger(v) ? v * 100 : v));
+const dateRange = (a, b) => (a && b && fmtDate(a) !== fmtDate(b) ? `${fmtDate(a)} – ${fmtDate(b)}` : fmtDate(b || a));
+function unsubCell(u) {
+  if (!u) return h("span", { class: "muted small" }, "none");
+  return h("span", { class: "unsub-cell" },
+    u.url ? ext(u.url, "Unsubscribe ↗", "Open their unsubscribe page in a new tab") : u.mailto ? ext(u.mailto, "By email ↗", "Write the unsubscribe email in your mail app") : null,
+    u.one_click ? pill("keep", "one-click", "They support one-click unsubscribe: the app can do it for you") : null);
+}
+function folderChips(list) {
+  const names = (list || []).map((f) => (typeof f === "string" ? { name: f } : f)).filter((f) => f && f.name);
+  return names.length ? h("span", { class: "sd-folders" }, names.slice(0, 6).map((f) => h("span", { class: "chip" }, icon("folder"), f.name, f.count ? h("small", {}, " " + fmtN(f.count)) : null))) : null;
+}
+function aiText(ai) { return !ai ? "" : typeof ai === "string" ? ai : ai.summary || ""; }
+function senderFacts(d, { samples: showSamples = true } = {}) {
+  const pct = pctOf(d.opened_pct ?? (d.read_rate != null ? d.read_rate * 100 : null));
+  const kpi = (k, v) => h("div", { class: "sd-kpi" }, h("span", {}, k), h("b", {}, v));
+  const subjects = (d.sample_subjects || []).slice(0, 6);
+  const samples = showSamples ? (d.samples || []).filter((m) => m && typeof m === "object").slice(0, 8) : [];
+  if (!showSamples) subjects.length = 0;
+  return h("div", { class: "sd" },
+    h("div", { class: "sd-kpis" }, kpi("Emails", fmtN(d.count)), kpi("Unread", fmtN(d.unread)), pct != null ? kpi("Opened", pct + "%") : null,
+      kpi("Size", fmtSize(d.bytes)), kpi("First – last", dateRange(d.first, d.last) || "–")),
+    aiText(d.ai) || d.category ? h("div", { class: "sd-line" }, icon("spark"), d.category ? pill("", d.category) : null, h("span", {}, aiText(d.ai))) : null,
+    (d.in_folders || []).length ? h("div", { class: "sd-line" }, icon("folder"), h("span", { class: "muted" }, "In "), folderChips(d.in_folders)) : null,
+    h("div", { class: "sd-line" }, icon("bell-off"), h("span", { class: "muted" }, "Unsubscribe: "), unsubCell(d.unsubscribe)),
+    samples.length ? mailList(samples) : subjects.length ? h("ul", { class: "sd-subjects" }, subjects.map((x) => h("li", {}, typeof x === "string" ? x : x.subject || ""))) : null,
+    d.gmail_url ? h("div", { class: "sd-line" }, gmailLink(d.gmail_url)) : null);
+}
+// a box that fills itself in; quiet: on an error it disappears (the rest of the view still works)
+function senderDetailBox(addr, quiet = false, opts = {}) {
+  const box = h("div", { class: "sd-box", "data-sd": addr }, h("span", { class: "skel w60" }), h("span", { class: "skel w40" }));
+  api("senders/detail?addr=" + encodeURIComponent(addr)).then((d) => fill(box, senderFacts(d, opts)))
+    .catch((e) => (quiet ? box.remove() : fill(box, h("p", { class: "muted small" }, e.message))));
+  return box;
+}
+
+// ---------- quick win details: who, how much, unsubscribe links, the newest emails, what's left alone ----------
+S.wd = null;
+S.wdOpen = new Set();
+S.winInc = new Map();  // quick win → the left-alone categories to include anyway
+async function openWinDetail(w) {
+  const dlg = $("#wd-dlg");
+  $("#wd-title").textContent = w.title;
+  fill($("#wd-body"), h("div", { class: "fp-cards cards" }, Array.from({ length: 4 }, () => h("div", { class: "skel skel-card" }))));
+  fill($("#wd-foot"));
+  S.wdOpen.clear();
+  if (!dlg.open) dlg.showModal();
+  let d;
+  try { d = await api("wins/detail?id=" + encodeURIComponent(w.id)); }
+  catch (e) { return fill($("#wd-body"), h("div", { class: "empty" }, icon("info"), h("b", {}, "Couldn't load the details"), h("span", {}, e.message))); }
+  S.wd = { w, d };
+  renderWinDetail();
+}
+function wdSelInfo() {
+  const { w, d } = S.wd;
+  const out = S.winOut.get(w.id) || new Set();
+  const senders = d.senders || [];
+  const kept = senders.filter((s) => !out.has(s.from_addr));
+  const n = kept.reduce((a, s) => a + (s.count || 0), 0);
+  const el = $("#wd-sel");
+  if (el) el.textContent = out.size ? `${kept.length} of ${plural(senders.length, "sender")} · ${plural(n, "email")}` : `All ${plural(senders.length, "sender")}`;
+  const c = $(`.win[data-win="${CSS.escape(w.id)}"] .win-toggle span`);
+  if (c) c.textContent = winCount(w, out);
+  const go = $("#wd-go");
+  if (go) go.disabled = !!(w.action && w.action.senders && !kept.length);
+}
+function renderWinDetail() {
+  const { w, d } = S.wd;
+  if (!S.winOut.has(w.id)) S.winOut.set(w.id, new Set());
+  if (!S.winInc.has(w.id)) S.winInc.set(w.id, new Set());
+  const out = S.winOut.get(w.id), inc = S.winInc.get(w.id);
+  const t = d.totals || {};
+  const senders = d.senders || [], samples = (d.samples || []).slice(0, 10);
+  const pickable = !!(w.action && w.action.senders);
+  const unsubCol = senders.some((s) => s.unsubscribe);
+  const stat = (k, v, sub) => h("div", { class: "card" }, h("div", { class: "k" }, k), h("div", { class: "v" }, v), sub ? h("div", { class: "sub" }, sub) : null);
+  const cols = 6 + (pickable ? 1 : 0) + (unsubCol ? 1 : 0);
+  const rows = [];
+  for (const s of senders) {
+    const addr = s.from_addr, open = S.wdOpen.has(addr), pct = pctOf(s.opened_pct);
+    rows.push(h("tr", { class: "wd-row" + (out.has(addr) ? " off" : ""), "data-addr": addr },
+      pickable ? h("td", { class: "cb" }, h("input", { type: "checkbox", checked: !out.has(addr), "aria-label": "Include " + addr, onchange: (e) => {
+        e.target.checked ? out.delete(addr) : out.add(addr);
+        e.target.closest("tr").classList.toggle("off", !e.target.checked);
+        wdSelInfo();
+      } })) : null,
+      h("td", {}, h("div", { class: "who" }, avatar(s.name, addr, s.domain), h("div", { class: "who-text" }, h("div", { class: "name" }, s.name || addr),
+        h("div", { class: "addr" }, addr), s.gmail_url ? h("div", { class: "addr" }, ext(s.gmail_url, "Preview in Gmail ↗", "Their emails in Gmail")) : null,
+        h("div", { class: "wd-what" }, s.category ? pill("", s.category) : null, aiText(s.ai) ? h("span", { class: "why ai" }, aiText(s.ai)) : null, folderChips(s.in_folders))))),
+      h("td", { class: "r" }, fmtN(s.count), s.unread ? h("div", { class: "addr" }, fmtN(s.unread) + " unread") : null),
+      h("td", {}, pct != null ? h("span", { class: "opened", title: `You opened ${pct}% of their emails` }, meter(pct / 100), pct + "%") : "–"),
+      h("td", { class: "r" }, fmtSize(s.bytes)),
+      h("td", { class: "when" }, dateRange(s.first, s.last)),
+      unsubCol ? h("td", {}, unsubCell(s.unsubscribe)) : null,
+      h("td", { class: "r" }, h("button", { class: "icon-btn wd-more" + (open ? " open" : ""), type: "button", "aria-expanded": String(open), title: open ? "Less" : "Recent emails and more",
+        "aria-label": "More about " + addr, onclick: () => { open ? S.wdOpen.delete(addr) : S.wdOpen.add(addr); renderWinDetail(); } }, icon("chevron")))));
+    if (open) {
+      rows.push(h("tr", { class: "detail" }, h("td", { colspan: cols }, senderDetailBox(addr))));
+    }
+  }
+  const left = Object.entries(d.left_alone || {}).map(([why, v]) => [why, typeof v === "object" && v ? v.count ?? v.n ?? 0 : v]).filter(([, n]) => n);
+  const keys = { ...REASON_KEY };
+  fill($("#wd-body"),
+    w.detail ? h("p", { class: "muted wd-desc" }, w.detail) : null,
+    h("div", { class: "fp-cards cards" }, stat("Emails", fmtN(t.emails ?? w.messages)), stat("Senders", fmtN(t.senders ?? senders.length)),
+      stat("Size", fmtSize(t.bytes ?? w.bytes)), stat("Unread", fmtN(t.unread), t.oldest ? dateRange(t.oldest, t.newest) : null)),
+    senders.length ? fpSection("Senders", h("span", { class: "muted small", id: "wd-sel" }),
+      pickable ? h("div", { class: "wl-head" }, h("span", {}, "Untick a sender to leave them out."), h("span", { class: "spacer" }),
+        h("button", { class: "linkish", type: "button", onclick: () => { out.clear(); renderWinDetail(); } }, "Tick all"),
+        h("button", { class: "linkish", type: "button", onclick: () => { senders.forEach((s) => out.add(s.from_addr)); renderWinDetail(); } }, "Untick all")) : null,
+      h("div", { class: "table-wrap" }, h("table", { class: "grid wd-tbl" },
+        h("thead", {}, h("tr", {}, pickable ? h("th", { class: "cb" }) : null, h("th", {}, "Sender"), h("th", { class: "r" }, "Emails"), h("th", {}, "Opened"), h("th", { class: "r" }, "Size"),
+          h("th", {}, "First – last"), unsubCol ? h("th", {}, "Unsubscribe") : null, h("th", {}))),
+        h("tbody", {}, rows)))) : null,
+    samples.length ? fpSection("Newest emails", h("span", { class: "muted small" }, "a sample of what this clean-up touches"), mailList(samples, { from: true })) : null,
+    left.length ? fpSection("Left alone", h("span", { class: "muted small" }, "kept out of this clean-up unless you include them"),
+      h("div", { class: "wd-left" }, left.map(([why, n]) => h("div", { class: "la-row", "data-reason": why },
+        h("div", { class: "la-line" }, h("span", {}, h("b", {}, fmtN(n)), ` ${why}`),
+          keys[why] && w.action ? h("label", { class: "check small la-inc" }, h("input", { type: "checkbox", checked: inc.has(keys[why]), "data-include": keys[why],
+            onchange: (e) => { e.target.checked ? inc.add(keys[why]) : inc.delete(keys[why]); } }), "Include these too") : null),
+        h("div", { class: "note-txt" + (INCLUDE_CAUTION[keys[why]] && inc.has(keys[why]) ? " warn-txt" : "") }, SKIP_NOTES[why] || ""))))) : null);
+  const label = !w.action ? (WIN_SPEC[w.id] ? "View these emails" : "Show me") : `Preview: ${CMD_KIND[w.action.kind] || w.action.kind}`;
+  fill($("#wd-foot"), h("span", { class: "spacer" }),
+    h("button", { class: "btn ghost", type: "button", onclick: () => $("#wd-dlg").close() }, "Close"),
+    h("button", { class: "btn primary", type: "button", id: "wd-go", onclick: () => { $("#wd-dlg").close(); reviewWin(w); } }, label));
+  wdSelInfo();
 }
 
 // ---------- wiring ----------
@@ -2267,7 +2732,16 @@ $("#ai-c-provider").onchange = () => {
   const p = S.aiSettings.presets.cloud[$("#ai-c-provider").value];
   if (p) { $("#ai-c-url").value = p.base_url; $("#ai-c-model").value = p.model; }
 };
-$$("#ai-default button").forEach((b) => b.onclick = () => { if (b.disabled) return; AI.def = b.dataset.b; renderAiDefault(); });
+$$("#ai-default button").forEach((b) => b.onclick = () => {
+  if (b.disabled) return;
+  AI.def = b.dataset.b;
+  renderAiDefault();
+  if (AI.def === "cloud" && !S.aiSettings.cloud.key_set && $("#ai-c-key")) $("#ai-c-key").focus();
+});
+$("#wd-close").onclick = () => $("#wd-dlg").close();
+$("#wd-dlg").addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });  // the backdrop
+// Enter in a field never closes the dialog (its first button is Close): it saves the key, or does nothing
+$("#ai-form").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.tagName === "INPUT") e.preventDefault(); });
 $("#ai-l-test").onclick = () => testAi("local");
 $("#ai-c-test").onclick = () => testAi("cloud");
 $("#ai-save").onclick = async () => { if (await saveAi()) $("#ai-dlg").close(); };
@@ -2391,7 +2865,7 @@ setInterval(renderLastSync, 60000);
 showSkeletons();
 pollJobs();  // pick up jobs already running (e.g. after a reload)
 loadAccounts();
-api("ai/settings").then((s) => { S.aiSettings = s; S.ai = s.default_backend; renderAiToggle(); }).catch(() => {});
+api("ai/settings").then((s) => { S.aiSettings = s; S.ai = sessionStorage.getItem("gc-ai") || s.default_backend; renderAiToggle(); }).catch(() => {});
 if (UI.tab && UI.tab !== "wins") showTab(UI.tab);
 refreshAll().then(() => {
   S.loaded = true;

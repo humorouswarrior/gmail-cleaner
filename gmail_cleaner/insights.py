@@ -327,3 +327,189 @@ def export_csv(store: Store, me: str) -> str:
             ]
         )
     return out.getvalue()
+
+
+# ---------- what a quick win (or a sender) is about, in detail ----------
+
+
+class InsightError(ValueError):
+    pass
+
+
+SAMPLES = 20
+SENDERS_SHOWN = 200
+
+
+def _folder_names_of(labels_field: str, labels: dict[str, str]) -> list[str]:
+    from .organize import _user_labels
+
+    return [labels.get(lid, lid) for lid in _user_labels(labels_field)]
+
+
+def _sender_entry(r: dict, store: Store, labels: dict[str, str], affected: int | None = None) -> dict:
+    """One sender's numbers for a detail panel: counts, opened %, unsubscribe info, recent subjects, folders."""
+    addr = r["from_addr"]
+    with store.db() as c:
+        rows = c.execute("SELECT subject, labels FROM messages WHERE from_addr=? ORDER BY date DESC LIMIT 300", (addr,)).fetchall()
+    subjects: list[str] = []
+    folders: dict[str, int] = {}
+    for m in rows:
+        s = (m["subject"] or "").strip()
+        if s and s not in subjects and len(subjects) < 5:
+            subjects.append(s[:150])
+        for name in _folder_names_of(m["labels"] or "", labels):
+            folders[name] = folders.get(name, 0) + 1
+    url, mailto = r.get("unsub_url"), r.get("unsub_mailto")
+    ai = r.get("ai")
+    out = {
+        "from_addr": addr,
+        "name": r.get("name") or "",
+        "domain": r.get("domain") or "",
+        "count": r["n"],
+        "affected": r["n"] if affected is None else affected,
+        "unread": r["unread"] or 0,
+        "inbox": r["inbox"] or 0,
+        "starred": r["starred"] or 0,
+        "opened_pct": round(100 * (r["n"] - (r["unread"] or 0)) / r["n"]) if r["n"] else 0,
+        "bytes": r["size"] or 0,
+        "first": r["oldest"],
+        "last": r["newest"],
+        "category": r["category"],
+        "suggestion": r["suggestion"],
+        "why": r["why"],
+        "protected": r["protected"],
+        "you_wrote_to": r["you_wrote_to"],
+        "ai": {"category": ai["category"], "summary": ai["summary"]} if ai else None,
+        "unsubscribe": {"url": url, "mailto": mailto, "one_click": bool(r.get("one_click"))} if (url or mailto) else None,
+        "sample_subjects": subjects,
+        "in_folders": [n for n, _ in sorted(folders.items(), key=lambda kv: -kv[1])],
+    }
+    return out
+
+
+def _samples(store: Store, ids: list[str], limit: int = SAMPLES) -> list[dict]:
+    out: list[dict] = []
+    with store.db() as c:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            out += [
+                dict(r)
+                for r in c.execute(
+                    f"SELECT id, from_addr, from_name, subject, snippet, date, size FROM messages WHERE id IN ({','.join('?' * len(chunk))})",
+                    chunk,
+                )
+            ]
+    out.sort(key=lambda m: -(m["date"] or 0))
+    return out[:limit]
+
+
+def _totals(store: Store, ids: list[str]) -> dict:
+    t = {"emails": 0, "senders": 0, "bytes": 0, "unread": 0, "oldest": None, "newest": None}
+    who: set[str] = set()
+    with store.db() as c:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            for r in c.execute(f"SELECT from_addr, size, date, labels FROM messages WHERE id IN ({','.join('?' * len(chunk))})", chunk):
+                t["emails"] += 1
+                t["bytes"] += r["size"] or 0
+                t["unread"] += " UNREAD " in (r["labels"] or "")
+                who.add(r["from_addr"])
+                if r["date"]:
+                    t["oldest"] = r["date"] if t["oldest"] is None else min(t["oldest"], r["date"])
+                    t["newest"] = r["date"] if t["newest"] is None else max(t["newest"], r["date"])
+    t["senders"] = len(who)
+    return t
+
+
+def _win_candidates(store: Store, me: str, win: dict, labels: dict[str, str]) -> list[str]:
+    """The ids a win's action would look at (before the guardrails), mirroring how quick_wins counted them."""
+    now = int(time.time())
+    wid = win["id"]
+    if wid == "old-promotions":
+        where, args = "labels LIKE '% CATEGORY_PROMOTIONS %' AND date < ?", (now - 365 * DAY,)
+    elif wid == "old-read-inbox":
+        where, args = "labels LIKE '% INBOX %' AND labels NOT LIKE '% UNREAD %' AND from_addr != ? AND date < ?", (me, now - 180 * DAY)
+    elif wid == "big-old":
+        where, args = "size > ? AND date < ? AND from_addr != ?", (5_000_000, now - 365 * DAY, me)
+    elif win.get("senders"):
+        who = win["senders"]
+        where = f"from_addr IN ({','.join('?' * len(who))})"
+        args = tuple(who)
+        kind = (win.get("action") or {}).get("kind")
+        if kind in ("archive", "move"):
+            where += " AND labels LIKE '% INBOX %'"
+        if wid == "finance-to-folder":
+            fid = next((i for i, n in labels.items() if n.lower() == "finance"), None)
+            if fid:
+                where += " AND labels NOT LIKE ?"
+                args += (f"% {fid} %",)
+    else:
+        return []
+    with store.db() as c:
+        return [r["id"] for r in c.execute(f"SELECT id FROM messages WHERE {where}", args)]
+
+
+def win_detail(store: Store, me: str, win_id: str, labels: dict[str, str] | None = None) -> dict:
+    """Everything behind one quick win, for its preview panel: the senders (with opened %, unsubscribe links,
+    recent subjects and folders), totals, the newest emails it would touch, and what the guardrails leave alone.
+    Raises InsightError when there's no such win (any more)."""
+    from . import actions, organize
+
+    labels = labels or {}
+    merges = organize.suggest_merges(store, me, labels) if win_id == "tidy-folders" else None
+    win = next((w for w in quick_wins(store, me, labels, merges) if w["id"] == win_id), None)
+    if not win:
+        raise InsightError(f"there's no quick win {win_id!r} any more (it may have been done already)")
+    cand = _win_candidates(store, me, win, labels)
+    act = win.get("action") or {}
+    left: dict[str, int] = {}
+    if act.get("kind") and cand:
+        p = actions.plan_ids(store, act["kind"], cand, label=act.get("label"), source=actions.INBOX)
+        ids = p.ids
+        left = {k: v for k, v in p.skipped.items() if v}
+    else:  # a review-only win: everything is shown, starred ones counted
+        ids = cand
+        with store.db() as c:
+            for i in range(0, len(cand), 500):
+                chunk = cand[i : i + 500]
+                for r in c.execute(f"SELECT labels FROM messages WHERE id IN ({','.join('?' * len(chunk))})", chunk):
+                    for key, lab in (("starred", " STARRED "), ("important", " IMPORTANT ")):
+                        if lab in r["labels"]:
+                            left[key] = left.get(key, 0) + 1
+    per: dict[str, int] = {}
+    with store.db() as c:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            for r in c.execute(
+                f"SELECT from_addr, COUNT(*) n FROM messages WHERE id IN ({','.join('?' * len(chunk))}) GROUP BY from_addr",
+                chunk,
+            ):
+                per[r["from_addr"]] = per.get(r["from_addr"], 0) + r["n"]
+    rows = {r["from_addr"]: r for r in sender_rows(store, me, min_count=1, limit=100_000) if r["from_addr"] in per}
+    top = sorted(per, key=lambda a: -per[a])
+    out = {
+        "win": win,
+        "senders": [_sender_entry(rows[a], store, labels, per[a]) for a in top[:SENDERS_SHOWN] if a in rows],
+        "more_senders": max(0, len(top) - SENDERS_SHOWN),
+        "totals": _totals(store, ids),
+        "samples": _samples(store, ids),
+        "left_alone": left,
+    }
+    if merges is not None:
+        out["merges"] = merges
+    return out
+
+
+def sender_detail(store: Store, me: str, sender: str, labels: dict[str, str] | None = None) -> dict:
+    """One sender in detail (row expanders on Senders, Triage, Organize): the win_detail sender shape plus the
+    20 newest emails. Raises InsightError for a sender with no mail in the cache."""
+    sender = (sender or "").strip().lower()
+    rows = [r for r in sender_rows(store, me, search=sender, min_count=1, limit=1000) if r["from_addr"] == sender]
+    if not rows:
+        raise InsightError(f"no mail from {sender} in the cache")
+    out = _sender_entry(rows[0], store, labels or {})
+    with store.db() as c:
+        ids = [r["id"] for r in c.execute("SELECT id FROM messages WHERE from_addr=? ORDER BY date DESC LIMIT ?", (sender, SAMPLES))]
+    out["samples"] = _samples(store, ids)
+    out["important"] = rows[0]["important"] or 0
+    return out

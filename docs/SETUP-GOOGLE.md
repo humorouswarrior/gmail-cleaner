@@ -53,7 +53,9 @@ Your browser opens Google's sign-in page.
 2. Google shows **"Google hasn't verified this app"**. That's expected: it's your own app, which Google hasn't reviewed. Click **Continue**.
 3. Allow the two permissions it asks for (below).
 
-The browser then says you can close the tab. The sign-in is saved in `~/.config/gmail-cleaner/token.json` (mode 600), so you won't be asked again on this computer.
+The browser then says you can close the tab. The sign-in is saved in `~/.config/gmail-cleaner/accounts/<email>.json` (mode 600), so you won't be asked again on this computer. Run `gmail-cleaner auth` again to add another Gmail account; `gmail-cleaner use EMAIL` switches between them.
+
+This client (type **Desktop app**) is for the app on your computer. The hosted site needs a separate **Web application** client: see [Hosting](HOSTING.md#one-time-google-cloud-set-up-for-using-your-real-mailbox-on-the-site).
 
 ## What the tool is allowed to do
 
