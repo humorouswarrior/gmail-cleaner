@@ -588,6 +588,19 @@ def add_rule(
     return {"rule_id": rid, "filter_id": f.get("id"), "applied": applied, "description": detail}
 
 
+def add_retention_rule(store: Store, folder: str, retention_days: int, retention_action: str) -> dict:
+    """A retention-only rule for a folder (match "folder"): run_retention tidies its old mail; no Gmail filter."""
+    folder = valid_folder(folder)
+    if retention_action not in ("archive", "trash"):
+        raise OrganizeError("retention is archive or trash")
+    if not isinstance(retention_days, int) or retention_days < 1:
+        raise OrganizeError("retention needs at least 1 day")
+    rid = store.add_rule("folder", folder, folder, False, False, retention_days, retention_action, None)
+    detail = f"rule: {retention_action} {folder} mail older than {retention_days} days"
+    store.log_action("rule", folder, detail, [], None)
+    return {"rule_id": rid, "filter_id": None, "applied": None, "description": detail}
+
+
 def delete_rule(g: Gmail, store: Store, rid: int) -> dict:
     """Stop the rule: removes its Gmail filter. Mail already filed stays where it is."""
     r = store.rule(rid)

@@ -334,7 +334,7 @@ function renderSenders() {
       h("td", { class: "r" }, fmtSize(s.size)),
       h("td", { class: "when" }, fmtDate(s.newest)),
       h("td", {}, pill(s.suggestion, s.suggestion, s.why), s.ai ? pill("ai", "AI: " + s.ai.suggestion, "From the " + (s.ai.model || "AI") + " model") : null,
-        h("div", { class: "why" + (s.ai ? " ai" : "") }, s.ai ? s.ai.summary : s.why)),
+        h("div", { class: "why" + (s.ai ? " ai" : "") }, s.ai ? s.ai.summary : s.why), h("div", { class: "ss-slot", "data-addr": s.from_addr }, senderChip(s.from_addr))),
       h("td", { class: "row-actions" },
         u ? h("span", { class: "unsub-link" }, u) : null,
         ib("eye", "View their emails", () => openFilter({ from: s.from_addr })),
@@ -349,6 +349,7 @@ function renderSenders() {
   $("#senders-empty").classList.toggle("hidden", S.senders.length > 0);
   $("#sel-all").checked = S.senders.length > 0 && S.senders.every((s) => S.selected.has(s.from_addr));
   renderBulk();
+  loadSenderSuggestions();
 }
 function toggleDetail(addr) { S.open.has(addr) ? S.open.delete(addr) : S.open.add(addr); renderSenders(); }
 const SOURCE = { history: ["history", "From your filing"], rule: ["rule", "Your rule"], ai: ["ai", "AI"], "rules-of-thumb": ["", "Suggested"] };
@@ -508,7 +509,7 @@ async function planApply(body, opts = {}) {
     const key = res.slice(4);
     return planApply({ ...body, include: body.include.includes(key) ? body.include.filter((k) => k !== key) : [...body.include, key] }, opts);
   }
-  if (res !== "ok") return;
+  if (res !== "ok") return null;
   let unsubRes = null;
   if (unsub && unsub.checked) unsubRes = await unsubscribeMany(opts.unsubscribe);
   const r = p.count ? await runJob(api("apply", { plan_id: p.plan_id })) : null;
@@ -519,6 +520,7 @@ async function planApply(body, opts = {}) {
   if (unsubRes) showUnsubscribeResults(unsubRes);
   clearSelection();
   renderBulk();
+  return r || unsubRes;
 }
 const act = (kind, senders, extra = {}) => planApply({ kind, target: { senders }, ...extra });
 
@@ -881,7 +883,7 @@ async function loadLargest() {
   const q = new URLSearchParams({ limit: 100 });
   if (s.larger_mb) q.set("min_mb", s.larger_mb);
   if (s.older_than_days) q.set("older_than_days", s.older_than_days);
-  const r = await api("largest?" + q);
+  const [r] = await Promise.all([api("largest?" + q), loadLargestHints()]);
   S.lg.rows = r.messages;
   const ids = new Set(r.messages.map((m) => m.id));
   for (const id of [...S.lg.sel]) if (!ids.has(id)) S.lg.sel.delete(id);
@@ -892,7 +894,7 @@ async function loadLargest() {
     return h("tr", { class: sel ? "sel" : "" },
       h("td", { class: "cb" }, h("input", { type: "checkbox", checked: sel, "aria-label": "Select " + (m.subject || "email"),
         onchange: (e) => { e.target.checked ? S.lg.sel.add(m.id) : S.lg.sel.delete(m.id); e.target.closest("tr").classList.toggle("sel", e.target.checked); renderBulk(); } })),
-      h("td", { class: "subject-cell" }, h("div", { class: "s" }, labelBadges(m), m.subject || "(no subject)"), m.snippet ? h("div", { class: "snip" }, m.snippet) : null),
+      h("td", { class: "subject-cell" }, h("div", { class: "s" }, labelBadges(m), m.subject || "(no subject)"), m.snippet ? h("div", { class: "snip" }, m.snippet) : null, largestHint(m)),
       h("td", {}, h("div", { class: "name" }, m.from_name || m.from_addr), m.from_name ? h("div", { class: "addr" }, m.from_addr) : null),
       h("td", { class: "r" }, fmtSize(m.size)), h("td", { class: "when", title: exact(m.date) }, fmtDate(m.date)),
       h("td", { class: "row-actions" },
@@ -905,6 +907,7 @@ async function loadLargest() {
   $("#largest-empty").classList.toggle("hidden", r.messages.length > 0);
   $("#largest-table").closest(".table-wrap").classList.toggle("hidden", !r.messages.length);
   $("#lg-sel-all").checked = r.messages.length > 0 && r.messages.every((m) => S.lg.sel.has(m.id));
+  renderSafeButton();
   renderBulk();
 }
 
@@ -1273,6 +1276,9 @@ async function refreshAll() {
   const jobs = [reloadList(), loadFolders().then(loadMerges), loadRules(), loadLargest(), refreshHistory(), loadWins(), loadStorage(), loadViews(), loadFolderPage()];
   if (S.tab === "cleanup") jobs.push(loadCleanup());
   if (S.tab === "filter") jobs.push(runFilter());
+  if (S.tab === "rules") jobs.push(loadRuleSuggestions());
+  if (S.tab === "wins") jobs.push(loadAiPicks());
+  if ($("#fp-dlg").open && S.fp.data) jobs.push(api("folders/panel?id=" + encodeURIComponent(S.fp.data.folder.id)).then((d) => { S.fp.data = d; renderFolderPanel(d); }).catch(() => {}));
   await Promise.all(jobs);
 }
 
@@ -1346,7 +1352,7 @@ function renderFolderTree() {
       onclick: () => { S.fd.closed.has(f.name) ? S.fd.closed.delete(f.name) : S.fd.closed.add(f.name); renderFolderTree(); } }, icon("chevron"))
       : h("span", { class: "caret-gap" });
     const editing = S.fd.editing === f.id;
-    const name = editing ? renameEditor(f) : h("span", { class: "fd-name", title: f.name }, icon("folder"),
+    const name = editing ? renameEditor(f) : h("button", { class: "fd-name", type: "button", title: `Organize ${f.name}`, onclick: () => openFolderPanel(f) }, icon("folder"),
       flat && f.parent ? h("span", { class: "muted" }, f.parent + "/") : null, h("span", { class: "leaf" }, f.leaf));
     const ind = h("div", { class: "fd-main" }, h("input", { type: "checkbox", checked: sel, "aria-label": "Select " + f.name,
       onchange: (e) => { e.target.checked ? S.fd.sel.add(f.id) : S.fd.sel.delete(f.id); e.target.closest("li").classList.toggle("sel", e.target.checked); fdSelBar(); } }),
@@ -1404,6 +1410,7 @@ function moreMenu(f) {
     if (was) return;
     const item = (ic, text, fn, cls = "") => h("button", { type: "button", role: "menuitem", class: cls, onclick: () => { closeFolderMenu(); fn(); } }, icon(ic), text);
     openMenu = h("div", { class: "menu fd-menu", role: "menu" },
+      item("spark", "Organize this folder", () => openFolderPanel(f)),
       item("external", "Open in Gmail", () => window.open(f.gmail_url, "_blank", "noopener,noreferrer")),
       item("eye", "Show emails", () => openFilter({ label_ids: [f.id] })),
       item("plus", "New sub-folder", () => newFolder(f.name + "/")),
@@ -1654,6 +1661,530 @@ async function loadTrashSenders() {
   if (r.available) bars($("#tr-senders"), r.senders.slice(0, 10), (s) => s.from_addr, (s) => s.count, (n) => plural(n, "email"));
 }
 
+// ---------- suggestions: one-click set-up wherever they show ----------
+const SUGG_SRC = { activity: ["history", "From your activity"], history: ["history", "From your activity"], ai: ["ai", "AI"], "rules-of-thumb": ["", "Rule of thumb"] };
+function suggSource(src) { const [cls, text] = SUGG_SRC[src] || ["", src || ""]; return text ? pill(cls, text) : null; }
+function confidence(c) {
+  if (c == null || c === "") return null;
+  const text = typeof c === "number" ? `${Math.round(c <= 1 ? c * 100 : c)}% sure` : `${c} confidence`;
+  return h("span", { class: "conf", title: "How sure the suggestion is" }, text);
+}
+function ruleText(r) {
+  if (!r) return "";
+  const what = { sender: "From", domain: "Anyone at", query: "Matching" }[r.match] || r.match;
+  const head = r.folder ? `${what} ${r.pattern} → ${r.folder}` : `${what} ${r.pattern}`;
+  const parts = [head, r.skip_inbox ? "skips the inbox" : null, r.mark_read ? "marked read" : null,
+    r.retention_days ? `${r.retention_action === "trash" ? "trashed" : "archived"} after ${r.retention_days} days` : null];
+  return parts.filter(Boolean).join(" · ");
+}
+// an action's target as /api/plan takes it (a bare address or search is accepted too)
+function planTarget(t) {
+  if (t && typeof t === "object") return t;
+  const s = String(t || "");
+  return s.includes("@") && !s.includes(" ") ? { senders: [s] } : { query: s };
+}
+async function createRule(rule) {
+  const r = await runJob(api("rules/create", { rule }));
+  if (!r) return null;
+  const a = r.applied;
+  toast((r.description || "Rule created") + (a && a.changed ? ` · ${plural(a.changed, "email")} filed now` : ""), a && a.action_id ? { label: "Undo filing", fn: () => undo(a.action_id) } : null);
+  loadRules();
+  return r;
+}
+// a suggestion runs as it is: an action opens the usual preview, several actions are previewed in turn, a merge
+// goes through the folder job, and a rule is set up (the engine checks it again first)
+async function applySuggestionRule(s) {
+  const r = await runJob(api("suggestions/apply", { suggestion: s }));
+  if (!r) return null;
+  const a = r.applied;
+  toast((r.description || `Set up: ${s.title}`) + (a && a.changed ? ` · ${plural(a.changed, "email")} filed now` : ""), a && a.action_id ? { label: "Undo filing", fn: () => undo(a.action_id) } : null);
+  loadRules();
+  return r;
+}
+async function runAction(a) {
+  if (a.kind === "filter" || a.kind === "show") return openFilter(a.target && a.target.filter || {});
+  const t = planTarget(a.target);
+  if (a.kind === "unsubscribe") return (t.senders || []).length === 1 ? unsubscribe(t.senders[0]) : null;
+  return planApply({ kind: a.kind, target: t, label: a.label || null, ...(a.source ? { source: a.source } : {}) });
+}
+async function runSuggestion(s) {
+  if (s.action) return runAction(s.action);
+  if (s.actions && s.actions.length) {
+    let done = 0;
+    for (const a of s.actions) { if (!(await runAction(a))) break; done += 1; }
+    if (done === s.actions.length && (s.rules || []).length && await ask("File their new mail there too?",
+      [h("p", {}, `Set up ${plural(s.rules.length, "rule")} so new mail from these senders goes straight into the new sub-folders.`)], "Set up rules")) {
+      for (const rule of s.rules) await applySuggestionRule({ title: ruleText(rule), rule });
+    }
+    return done;
+  }
+  if (s.merge) {
+    const n = s.merge.from.length;
+    if (!(await ask(s.title, [h("p", {}, s.why || ""), h("p", { class: "muted small" }, `${plural(n, "folder")} deleted afterwards; their mail moves into the other. This can't be undone automatically.`)], "Merge", true))) return null;
+    return folderOp({ op: "merge_many", ids: s.merge.from, into: s.merge.into });
+  }
+  if (s.rule) return applySuggestionRule(s);
+  toast("Nothing to set up for this one");
+  return null;
+}
+
+// ---------- suggested rules (Rules page) ----------
+S.rs = { ai: false, list: [], loading: false };
+async function loadRuleSuggestions() {
+  const box = $("#rs-list");
+  if (!S.rs.list.length) fill(box, Array.from({ length: 2 }, () => h("div", { class: "skel skel-card" })));
+  let r;
+  try { r = await api("suggestions/rules?ai=" + (S.rs.ai ? 1 : 0)); }
+  catch (e) { return fill(box, h("p", { class: "muted small" }, e.message)); }
+  S.rs.list = r.suggestions || [];
+  $("#rs-backend").textContent = r.ai ? "Using: " + r.backend_label : "";
+  $("#rs-note").textContent = r.note || "";
+  $("#rs-note").classList.toggle("hidden", !r.note);
+  renderRuleSuggestions();
+}
+function renderRuleSuggestions() {
+  const list = S.rs.list;
+  fill($("#rs-list"), list.length ? list.map(ruleSuggCard)
+    : h("div", { class: "empty slim" }, icon("check"), h("b", {}, "No suggestions right now"), h("span", {}, S.rs.ai ? "The AI had nothing to add either." : "Sync more mail, or try Ask AI for more.")));
+}
+function ruleSuggCard(s) {
+  const n = (s.affects || {}).existing || 0, bytes = (s.affects || {}).bytes || 0;
+  return h("div", { class: "sugg", "data-sugg": s.id },
+    h("span", { class: "win-ic move" }, icon(s.rule && s.rule.retention_days ? "clock" : s.rule && s.rule.folder ? "folder" : "bolt")),
+    h("div", { class: "sugg-main" },
+      h("div", { class: "sugg-title" }, s.title),
+      s.why ? h("div", { class: "sugg-why" }, s.why) : null,
+      s.rule ? h("div", { class: "sugg-rule" }, ruleText(s.rule)) : null,
+      h("div", { class: "sugg-meta" }, suggSource(s.source), confidence(s.confidence),
+        h("span", { class: "muted small" }, n ? `affects ${plural(n, "existing email")}` + (bytes ? ` · ${fmtSize(bytes)}` : "") : "for new mail only"))),
+    h("div", { class: "sugg-acts" },
+      h("button", { class: "btn sm primary", type: "button", onclick: () => setupRuleSuggestion(s) }, icon("bolt"), "Set up"),
+      h("button", { class: "btn sm ghost", type: "button", onclick: () => dismissRuleSuggestion(s) }, "Dismiss")));
+}
+async function setupRuleSuggestion(s) {
+  const card = $(`.sugg[data-sugg="${CSS.escape(String(s.id))}"]`);
+  if (card) card.classList.add("busy");
+  const r = await runJob(api("suggestions/rules/apply", { id: s.id }));
+  if (card) card.classList.remove("busy");
+  if (!r) return;
+  const a = r.applied;
+  toast(`Set up: ${s.title}` + (a && a.changed ? ` · ${plural(a.changed, "email")} filed now` : ""), a && a.action_id ? { label: "Undo filing", fn: () => undo(a.action_id) } : null);
+  S.rs.list = S.rs.list.filter((x) => x.id !== s.id);
+  renderRuleSuggestions();
+  loadRules();
+}
+async function dismissRuleSuggestion(s) {
+  try { await api("suggestions/rules/dismiss", { id: s.id }); } catch (e) { return toast(e.message); }
+  S.rs.list = S.rs.list.filter((x) => x.id !== s.id);
+  renderRuleSuggestions();
+  toast("Dismissed: it won't be suggested again", { label: "Undo", fn: async () => { await api("suggestions/rules/dismiss", { id: s.id, undo: true }).catch(() => {}); loadRuleSuggestions(); } });
+}
+function goSuggestedRules() {
+  showTab("rules");
+  loadRuleSuggestions();
+  $("#rs-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+// ---------- sender rows: a "Suggested: …" chip, fetched for the rows on screen ----------
+S.ss = new Map();
+async function loadSenderSuggestions() {
+  const want = S.senders.slice(0, 80).map((s) => s.from_addr).filter((a) => !S.ss.has(a));
+  if (want.length) {
+    let r;
+    try { r = await api("suggestions/senders?addrs=" + encodeURIComponent(want.join(","))); } catch (e) { return; }
+    for (const a of want) S.ss.set(a, r.suggestions[a] || null);
+  }
+  for (const slot of $$("#senders-table .ss-slot")) fill(slot, senderChip(slot.dataset.addr));
+}
+function senderChip(addr) {
+  const s = S.ss.get(addr);
+  if (!s || !s.title) return null;
+  return h("button", { class: "ss-chip", type: "button", title: [s.why, s.source === "ai" ? "(AI)" : ""].filter(Boolean).join(" ") || "One click",
+    onclick: (e) => { e.stopPropagation(); runSuggestion(s); } }, icon(s.rule ? "bolt" : "spark"), h("span", {}, "Suggested: " + s.title));
+}
+
+// ---------- the folder panel ----------
+S.fp = { stack: [], data: null };
+async function openFolderPanel(f, push = false) {
+  const dlg = $("#fp-dlg");
+  if (!push) S.fp.stack = [];
+  else if (S.fp.data) S.fp.stack.push(S.fp.data.folder);
+  $("#fp-title").textContent = f.name || "";
+  $("#fp-back").classList.toggle("hidden", !S.fp.stack.length);
+  fill($("#fp-body"), h("div", { class: "fp-cards" }, Array.from({ length: 4 }, () => h("div", { class: "skel skel-card" }))));
+  if (!dlg.open) dlg.showModal();
+  await loadFolders().catch(() => {});
+  let d;
+  try { d = await api("folders/panel?id=" + encodeURIComponent(f.id)); }
+  catch (e) { return fill($("#fp-body"), h("div", { class: "empty" }, icon("info"), h("b", {}, "Couldn't open this folder"), h("span", {}, e.message))); }
+  S.fp.data = d;
+  renderFolderPanel(d);
+}
+function fpBack() {
+  const prev = S.fp.stack.pop();
+  S.fp.data = null;
+  if (prev) openFolderPanel(prev, false).then(() => {});
+}
+function fpSection(title, extra, ...body) {
+  return h("section", { class: "fp-sec" }, h("div", { class: "fp-sec-head" }, h("h4", {}, title), extra || null), ...body);
+}
+function renderFolderPanel(d) {
+  const f = d.folder || {};
+  $("#fp-title").textContent = f.name || "";
+  const name = (x) => x.name || x.leaf || x.id;
+  const subs = d.subfolders || [], senders = d.top_senders || [], ages = d.by_age || [], rules = d.rules || [], sugg = d.suggestions || [];
+  const stat = (k, v, sub) => h("div", { class: "card" }, h("div", { class: "k" }, k), h("div", { class: "v" }, v), sub ? h("div", { class: "sub" }, sub) : null);
+  const ageMax = Math.max(1, ...ages.map((b) => b.count || 0));
+  fill($("#fp-body"),
+    h("div", { class: "fp-cards cards" },
+      stat("Emails", fmtN(f.count)), stat("Unread", fmtN(f.unread)), stat("Size", fmtSize(f.bytes)),
+      stat("Oldest", f.oldest ? fmtDate(f.oldest) : "–", f.newest ? "newest " + fmtDate(f.newest) : null)),
+    h("div", { class: "fp-acts" },
+      h("button", { class: "btn sm primary", type: "button", id: "fp-show", onclick: () => { $("#fp-dlg").close(); openFilter({ label_ids: [f.id] }); } }, icon("eye"), "Show emails"),
+      f.gmail_url ? h("a", { class: "btn sm", href: f.gmail_url, target: "_blank", rel: "noopener noreferrer" }, icon("external"), "Open in Gmail") : null,
+      h("button", { class: "btn sm", type: "button", onclick: () => { $("#fp-dlg").close(); newFolder(f.name + "/"); } }, icon("plus"), "New sub-folder"),
+      h("button", { class: "btn sm", type: "button", onclick: () => { $("#fp-dlg").close(); showTab("rules"); $("#r-folder").value = f.name; $("#r-pattern").focus(); } }, icon("bolt"), "Add a rule")),
+    fpSection("Suggestions", h("span", { class: "muted small" }, sugg.length ? "one click each; mail changes are previewed first" : ""),
+      sugg.length ? h("div", { class: "sugg-list" }, sugg.map((s) => h("div", { class: "sugg compact" },
+        h("div", { class: "sugg-main" }, h("div", { class: "sugg-title" }, s.title), s.why ? h("div", { class: "sugg-why" }, s.why) : null,
+          h("div", { class: "sugg-meta" }, suggSource(s.source), confidence(s.confidence))),
+        h("div", { class: "sugg-acts" }, h("button", { class: "btn sm primary fp-sugg-go", type: "button", onclick: () => runSuggestion(s) },
+          s.merge ? icon("folders") : s.action || s.actions ? icon("check") : icon("bolt"), s.merge ? "Merge" : s.action || s.actions ? "Apply" : "Set up")))))
+        : h("p", { class: "muted small" }, "Nothing to suggest: this folder looks tidy.")),
+    subs.length ? fpSection("Sub-folders", null, h("ul", { class: "fp-subs" }, subs.map((s) => h("li", {},
+      h("button", { class: "linkish fp-sub", type: "button", onclick: () => openFolderPanel({ id: s.id, name: s.name }, true) }, icon("folder"), (s.name || "").split("/").pop() || name(s)),
+      h("span", { class: "muted small" }, plural(s.count ?? s.total ?? 0, "email")))))) : null,
+    fpSection("Top senders", null, senders.length ? h("ul", { class: "fp-senders" }, senders.map((s) => {
+      const addr = s.from_addr;
+      return h("li", {},
+        h("div", { class: "who" }, avatar(s.name, addr), h("div", { class: "who-text" }, h("div", { class: "name" }, s.name || addr), s.name ? h("div", { class: "addr" }, addr) : null)),
+        h("span", { class: "fp-n" }, fmtN(s.count ?? s.n), s.bytes || s.size ? h("small", {}, fmtSize(s.bytes || s.size)) : null),
+        h("span", { class: "fp-sacts" },
+          h("button", { class: "btn sm", type: "button", title: "Move their mail in this folder somewhere else", onclick: () => moveDialog({ senders: [addr] }, f.id) }, "Move out"),
+          h("button", { class: "btn sm", type: "button", onclick: () => moveToSubfolder(f, s) }, "Move to sub-folder")));
+    })) : h("p", { class: "muted small" }, "Empty.")),
+    ages.length ? fpSection("By age", null, h("div", { class: "bars" }, ages.map((b) => {
+      const fl = h("span", { class: "fill" });
+      fl.style.width = Math.max(1, (100 * (b.count || 0)) / ageMax) + "%";
+      return h("div", { class: "sbar" }, h("span", { class: "bl", title: b.bucket || b.label }, b.bucket || b.label), h("span", { class: "track" }, fl), h("span", { class: "bv" }, fmtN(b.count) + (b.bytes ? " · " + fmtSize(b.bytes) : "")));
+    }))) : null,
+    fpSection("Rules filing here", null, rules.length ? h("ul", { class: "fp-rules" }, rules.map((r) => h("li", {}, icon("bolt"), h("span", {}, ruleText(r)),
+      h("button", { class: "btn sm ghost danger", type: "button", onclick: async () => { await deleteRule(r); openFolderPanel(f); } }, "Stop"))))
+      : h("p", { class: "muted small" }, "No rule files mail here yet.")));
+}
+async function moveToSubfolder(f, s) {
+  const addr = s.from_addr;
+  const guess = (s.name || addr.split("@")[1] || "").split(/[.@ ]/)[0];
+  const to = h("input", { list: "folder-list", value: `${f.name}/${guess ? guess[0].toUpperCase() + guess.slice(1) : ""}`, "aria-label": "Sub-folder" });
+  if (!(await ask(`Move ${s.name || addr} into a sub-folder`, [h("label", {}, "Sub-folder", to), h("p", { class: "muted small" }, `Their mail in ${f.name} moves there; it's made if it doesn't exist.`)], "Preview")) || !to.value.trim()) return;
+  planApply({ kind: "move", target: { senders: [addr] }, label: to.value.trim(), source: f.id });
+}
+
+// ---------- largest: hints ----------
+async function loadLargestHints() {
+  let r;
+  try { r = await api("suggestions/largest?limit=200"); } catch (e) { S.lg.hints = {}; return; }
+  S.lg.hints = r.hints || {};
+}
+const isSafe = (x) => x && (x.hint === "trash" || String(x.hint).startsWith("likely safe"));
+function largestHint(m) {
+  const x = (S.lg.hints || {})[m.id];
+  if (!x || !x.hint) return null;
+  const reason = String(x.reason || "").replace(/^likely safe to trash:\s*/, "");
+  return h("span", { class: "lg-hint" }, pill(isSafe(x) ? "trash" : "keep", isSafe(x) ? "likely safe to trash" : "keep", x.reason), reason ? h("span", { class: "muted small" }, reason) : null);
+}
+function renderSafeButton() {
+  const ids = Object.entries(S.lg.hints || {}).filter(([, x]) => isSafe(x)).map(([id]) => id);
+  $("#lg-safe").classList.toggle("hidden", !ids.length);
+  $("#lg-safe span").textContent = `Trash all likely-safe (${fmtN(ids.length)})`;
+  return ids;
+}
+
+// ---------- the command bar ----------
+const CMD_KIND = { archive: "Archive", trash: "Move to Trash", move: "Move", label: "Label", read: "Mark read", unsubscribe: "Unsubscribe", filter: "Show emails", show: "Show emails" };
+function openCommand() {
+  const dlg = $("#cmd-dlg");
+  if (document.querySelector("dialog[open]") && !dlg.open) return;
+  if (!dlg.open) dlg.showModal();
+  if (!S.cmd) fill($("#cmd-res"), cmdHelp());
+  $("#cmd-input").focus();
+  $("#cmd-input").select();
+}
+function cmdHelp() {
+  const ex = ["archive LinkedIn emails older than 3 months", "always move bank statements to Finance", "trash promotions older than a year", "show unread mail from GitHub"];
+  return h("div", { class: "cmd-help" }, h("div", { class: "muted small" }, "Try:"),
+    h("ul", {}, ex.map((t) => h("li", {}, h("button", { class: "linkish", type: "button", onclick: () => { $("#cmd-input").value = t; runCommand(); } }, t)))),
+    h("div", { class: "muted small" }, "Nothing changes until you confirm the preview. Opens with / or Ctrl+K anywhere."));
+}
+async function runCommand() {
+  const text = $("#cmd-input").value.trim();
+  if (!text) return;
+  const res = $("#cmd-res");
+  fill(res, h("div", { class: "cmd-card" }, h("span", { class: "skel w60" }), h("p", {}), h("span", { class: "skel w40" })));
+  let r;
+  try { r = await api("nl/command", { text }); }
+  catch (e) { S.cmd = null; return fill(res, h("div", { class: "cmd-err" }, icon("info"), h("div", {}, h("b", {}, "Hmm, that didn't work"), h("p", {}, e.message), h("p", { class: "muted small" }, "Try rephrasing, e.g. “archive emails from news@example.com older than 30 days”.")))); }
+  S.cmd = { ...r, text };
+  renderCommand(r);
+}
+function unsureList(u) {
+  if (!u) return [];
+  if (u === true) return ["I'm not completely sure I understood: check the preview."];
+  return [u].flat().filter(Boolean).map(String);
+}
+function renderCommand(r) {
+  const unsure = unsureList(r.unsure);
+  const isRule = !!r.rule;
+  const kind = isRule ? "New rule" : CMD_KIND[r.kind] || r.kind || "Action";
+  const go = isRule ? "Create rule" : r.kind === "filter" || r.kind === "show" ? "Show emails" : "Preview";
+  fill($("#cmd-res"), h("div", { class: "cmd-card" },
+    h("div", { class: "cmd-k" }, icon(isRule ? "bolt" : KIND_ICON[r.kind] || "spark"), kind, r.label ? h("span", { class: "muted" }, " → " + r.label) : null),
+    h("p", { class: "cmd-expl" }, r.explanation || ""),
+    isRule ? h("p", { class: "sugg-rule" }, ruleText(r.rule)) : null,
+    unsure.length ? h("ul", { class: "cmd-unsure" }, unsure.map((u) => h("li", {}, icon("info"), h("span", {}, u)))) : null,
+    h("div", { class: "cmd-foot" }, h("span", { class: "muted small" }, [r.backend_label, r.note].filter(Boolean).join(" · ")), h("span", { class: "spacer" }),
+      h("button", { class: "btn primary", type: "button", id: "cmd-go", onclick: () => doCommand(r) }, go))));
+}
+async function doCommand(r) {
+  $("#cmd-dlg").close();
+  if (r.rule) return createRule(r.rule);
+  const t = planTarget(r.target);
+  if (r.kind === "filter" || r.kind === "show") return openFilter(t.filter || {});
+  if (r.kind === "unsubscribe") {
+    const who = t.senders || [];
+    if (who.length === 1) return unsubscribe(who[0]);
+    if (!who.length) return toast("Name the sender to unsubscribe from");
+    const res = await unsubscribeMany(who);
+    toast(`Unsubscribed from ${res.done}`);
+    return showUnsubscribeResults(res);
+  }
+  planApply({ kind: r.kind, target: t, label: r.label || null, ...(r.source ? { source: r.source } : {}) });
+}
+
+// ---------- filter: describe it ----------
+async function describeFilter() {
+  const text = $("#fl-describe").value.trim();
+  const out = $("#fl-describe-res");
+  if (!text) return;
+  out.classList.remove("hidden");
+  fill(out, h("span", { class: "skel w60" }));
+  let r;
+  try { r = await api("nl/filter", { text }); }
+  catch (e) { return fill(out, h("span", { class: "res-bad" }, e.message)); }
+  writeSpec(r.spec || {});
+  filterChanged(0);
+  const unsure = unsureList(r.unsure);
+  fill(out, icon("check"), h("span", {}, r.explanation || "Filled in."), unsure.length ? h("span", { class: "warn-txt" }, " " + unsure.join(" ")) : null,
+    h("span", { class: "muted small" }, " · " + (r.backend_label || "")));
+}
+
+// ---------- triage: one sender at a time ----------
+S.tg = { queue: [], i: 0, total: 0, hist: [], pending: null, loaded: false };
+const TG_KEYS = { k: "keep", a: "archive", u: "unsubscribe", m: "move", t: "trash", s: "skip" };
+const TG_DEFAULT = [["keep", "Keep"], ["archive", "Archive"], ["unsubscribe", "Unsubscribe"], ["move", "Move"], ["trash", "Trash"], ["skip", "Skip"]];
+const TG_ICON = { keep: "check", archive: "archive", unsubscribe: "bell-off", move: "move", trash: "trash", skip: "chevron" };
+async function loadTriage() {
+  fill($("#tg-card"), h("div", { class: "skel skel-card tg-skel" }));
+  let r;
+  try { r = await api("triage/queue?limit=40"); }
+  catch (e) { return fill($("#tg-card"), h("div", { class: "empty" }, icon("info"), h("b", {}, "Triage isn't available"), h("span", {}, e.message))); }
+  Object.assign(S.tg, { queue: r.queue || [], i: 0, total: (r.queue || []).length, remaining: r.remaining, hist: [], pending: null, loaded: true });
+  renderTriage();
+}
+const TG_LETTER = { k: "keep", a: "archive", u: "unsubscribe", m: "move", t: "trash", s: "skip" };
+// an option's decision ("archive"), whether it's given as a decision or a shortcut letter
+const tgKey = (x) => { const k = (typeof x === "string" ? x : x && (x.decision || x.key || x.kind)) || ""; return TG_LETTER[k] || k; };
+// the decision a suggestion amounts to: its action's kind, or "move" for a filing rule
+function tgSuggested(s) {
+  const g = s.suggestion;
+  if (!g) return "";
+  if (typeof g === "string") return tgKey(g);
+  if (g.action) return tgKey(g.action.kind);
+  if (g.rule) return g.rule.folder ? "move" : "archive";
+  return g.title && /^keep/i.test(g.title) ? "keep" : "";
+}
+function tgOptions(s) {
+  const opts = (s.options && s.options.length ? s.options : TG_DEFAULT.map(([key, label]) => ({ key, label }))).map((o) => ({ ...o, key: tgKey(o) }));
+  if (!opts.some((o) => o.key === "skip")) opts.push({ key: "skip", label: "Skip" });
+  return opts;
+}
+function renderTriage() {
+  const t = S.tg, s = t.queue[t.i];
+  $("#tg-count").textContent = t.total ? `${fmtN(Math.min(t.i + 1, t.total))} of ${plural(t.total, "sender")}` + (t.remaining > t.total ? ` (${fmtN(t.remaining)} in all)` : "") : "";
+  $("#tg-bar").style.width = (t.total ? (100 * Math.min(t.i, t.total)) / t.total : 0) + "%";
+  $("#tg-undo").disabled = !t.hist.length;
+  if (!s) {
+    return fill($("#tg-card"), h("div", { class: "empty" }, icon("check"), h("b", {}, t.total ? "All done" : "Nothing to triage"),
+      h("span", {}, t.total ? `You went through ${plural(t.total, "sender")}.` : "No big senders in the inbox right now."),
+      h("button", { class: "btn", type: "button", onclick: resetTriage }, "Start over")));
+  }
+  const sug = tgSuggested(s), why = s.suggestion && typeof s.suggestion === "object" ? s.suggestion.why || s.suggestion.reason : "";
+  const sugTitle = s.suggestion && typeof s.suggestion === "object" ? s.suggestion.title : "";
+  const ai = s.ai && typeof s.ai === "object" ? s.ai.summary : s.ai;
+  const opts = tgOptions(s);
+  const shortcut = (k) => Object.entries(TG_KEYS).find(([, v]) => v === k)?.[0];
+  const subjects = (s.subjects || []).slice(0, 5);
+  fill($("#tg-card"), h("article", { class: "tg-card", "data-sender": s.sender },
+    h("div", { class: "tg-top" }, avatar(s.name, s.sender, s.domain),
+      h("div", { class: "tg-who" }, h("div", { class: "tg-name" }, s.name || s.sender), h("div", { class: "addr" }, s.sender, s.gmail_url ? [" · ", gmailLink(s.gmail_url)] : null)),
+      h("div", { class: "tg-nums" }, h("div", {}, h("b", {}, fmtN(s.count_in_inbox)), h("span", {}, "in inbox")), h("div", {}, h("b", {}, fmtN(s.unread)), h("span", {}, "unread")),
+        s.newest ? h("div", {}, h("b", {}, fmtDate(s.newest)), h("span", {}, "latest")) : null)),
+    subjects.length ? h("ul", { class: "tg-subjects" }, subjects.map((x) => h("li", {}, typeof x === "string" ? x : x.subject || ""))) : null,
+    ai ? h("div", { class: "tg-ai" }, icon("spark"), h("span", {}, ai)) : null,
+    sug || sugTitle ? h("div", { class: "tg-sug" }, icon("spark"), "Suggested: ", h("b", {}, sugTitle || (opts.find((o) => o.key === sug) || {}).label || sug), why ? h("span", { class: "muted" }, " — " + why) : null) : null,
+    h("div", { class: "tg-btns" }, opts.map((o) => h("button", { class: "btn tg-btn" + (o.key === sug ? " suggested" : "") + (o.key === "trash" ? " danger" : ""), type: "button", "data-key": o.key,
+      onclick: () => triageDecide(o.key) }, icon(TG_ICON[o.key] || "spark"), h("span", {}, o.label || o.key), shortcut(o.key) ? h("kbd", {}, shortcut(o.key).toUpperCase()) : null))),
+    h("div", { id: "tg-confirm" })));
+}
+async function triageDecide(key) {
+  const t = S.tg, s = t.queue[t.i];
+  if (!s || t.busy) return;
+  if (t.pending) return;  // answer the open confirm first
+  const opt = tgOptions(s).find((o) => o.key === key) || { key };
+  if (key === "keep" || key === "skip") return triageRecord(s, key, null);
+  if (key === "unsubscribe") {
+    t.busy = true;
+    let r;
+    try { r = await api("triage/decide", { sender: s.sender, decision: "unsubscribe", run: true }); } catch (e) { t.busy = false; return toast(e.message); }
+    t.busy = false;
+    const u = r.unsubscribe || {};
+    if (u.method === "one-click") toast(u.ok ? `Unsubscribed from ${s.name || s.sender}` : "Their unsubscribe service failed; try their link");
+    else if (u.url || u.mailto) toast("This one needs a step on their side", { label: "Open their page", fn: () => window.open(u.url || u.mailto, "_blank", "noopener,noreferrer") });
+    return triageNext(s, key, null);
+  }
+  // archive / trash / move: a compact preview right in the card
+  const a = opt.action || {};
+  const g = s.suggestion && typeof s.suggestion === "object" ? s.suggestion : {};
+  let label = a.label || opt.folder || (g.rule && g.rule.folder) || (g.action && g.action.label) || null;
+  if (key === "move" && !label) {
+    await loadFolders().catch(() => {});
+    const to = h("input", { list: "folder-list", placeholder: "Folder", "aria-label": "Folder" });
+    if (!(await ask("Move to a folder", [h("label", {}, "Folder", to)], "Preview")) || !to.value.trim()) return;
+    label = to.value.trim();
+  }
+  const body = { kind: a.kind || key, target: a.target ? planTarget(a.target) : { senders: [s.sender] }, label: key === "move" ? label : null, ...(a.source ? { source: a.source } : {}) };
+  let p;
+  try { p = await api("plan", body); } catch (e) { return toast(e.message); }
+  const left = Object.entries(p.skipped || {}).filter(([, n]) => n).map(([why, n]) => `${fmtN(n)} ${why}`);
+  t.pending = { p, s, key };
+  fill($("#tg-confirm"), h("div", { class: "tg-confirm" + (body.kind === "trash" ? " danger" : "") },
+    h("div", {}, h("b", {}, `${CMD_KIND[body.kind] || body.kind} ${plural(p.count, "email")}`), body.label ? ` to ${body.label}` : "", "?",
+      left.length ? h("div", { class: "muted small" }, icon("shield"), " Left alone: " + left.join(", ")) : null),
+    h("span", { class: "spacer" }),
+    h("button", { class: "btn sm ghost", type: "button", onclick: triageCancel }, "Cancel", h("kbd", {}, "Esc")),
+    h("button", { class: "btn sm " + (body.kind === "trash" ? "danger solid" : "primary"), type: "button", id: "tg-ok", onclick: triageConfirm, disabled: !p.count }, p.count ? "Confirm" : "Nothing to do", h("kbd", {}, "Enter"))));
+  $("#tg-ok").focus();
+}
+function triageCancel() { S.tg.pending = null; const c = $("#tg-confirm"); if (c) c.replaceChildren(); }
+async function triageConfirm() {
+  const pend = S.tg.pending;
+  if (!pend) return;
+  S.tg.pending = null;
+  const job = runJob(api("apply", { plan_id: pend.p.plan_id }));  // runs in the background; the next card shows at once
+  job.then((r) => { if (r) toast(`${CMD_KIND[pend.p.kind] || pend.p.kind}: ${plural(r.changed, "email")} from ${pend.s.name || pend.s.sender}`, r.action_id ? { label: "Undo", fn: () => undo(r.action_id) } : null); });
+  triageRecord(pend.s, pend.key, job);
+}
+async function triageRecord(s, key, job) {
+  try { await api("triage/decide", { sender: s.sender, decision: key }); } catch (e) { return toast(e.message); }
+  triageNext(s, key, job);
+}
+function triageNext(s, key, job) {
+  S.tg.hist.push({ s, key, i: S.tg.i, job });
+  S.tg.i += 1;
+  renderTriage();
+}
+async function triageUndo() {
+  const t = S.tg, last = t.hist.pop();
+  if (!last) return;
+  triageCancel();
+  if (last.job) { const r = await last.job; if (r && r.action_id) await undo(r.action_id); }
+  await api("triage/decide", { sender: last.s.sender, decision: "undo" }).catch(() => {});
+  t.i = last.i;
+  if (last.key === "unsubscribe") toast("Back to that sender (an unsubscribe can't be taken back)");
+  renderTriage();
+}
+async function resetTriage() {
+  try { await api("triage/reset", {}); } catch (e) { return toast(e.message); }
+  loadTriage();
+}
+function triageKeys(e) {
+  if (S.tab !== "triage" || document.querySelector("dialog[open]") || e.ctrlKey || e.metaKey || e.altKey || inField(e.target)) return;
+  if (S.tg.pending) {
+    if (e.key === "Enter") { e.preventDefault(); triageConfirm(); }
+    if (e.key === "Escape") { e.preventDefault(); triageCancel(); }
+    return;
+  }
+  if (e.key === "z" || e.key === "Backspace") { e.preventDefault(); return triageUndo(); }
+  const key = TG_KEYS[e.key.toLowerCase()];
+  const s = S.tg.queue[S.tg.i];
+  if (key && s && tgOptions(s).some((o) => o.key === key)) { e.preventDefault(); triageDecide(key); }
+}
+const inField = (el) => !!el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
+
+// ---------- quick wins: the AI picks card ----------
+async function loadAiPicks() {
+  const [rs, tg] = await Promise.all([api("suggestions/rules").catch(() => null), api("triage/queue?limit=40").catch(() => null)]);
+  const parts = [];
+  if (tg && tg.queue.length) parts.push(`${plural(tg.queue.length, "big sender")} to go through, one key each`);
+  if (rs && rs.suggestions.length) parts.push(`${plural(rs.suggestions.length, "rule")} suggested from your activity`);
+  $("#ai-picks").classList.toggle("hidden", !tg && !rs);
+  if (parts.length) $("#ai-picks-text").textContent = parts.join(" · ") + ".";
+  fill($("#ai-picks .win-nums"), rs && rs.suggestions.length ? [h("div", { class: "v" }, fmtN(rs.suggestions.length)), h("div", { class: "k" }, "suggested rules")] : null);
+}
+
+// ---------- keep it tidy automatically ----------
+async function openAutomation() {
+  closeMenu();
+  const dlg = $("#auto-dlg");
+  if (!dlg.open) dlg.showModal();
+  await loadAutomation();
+}
+async function loadAutomation() {
+  let st;
+  try { st = await api("automation"); }
+  catch (e) { $("#auto-on").disabled = true; $("#auto-run").disabled = true; $("#auto-note").textContent = e.message; return fill($("#auto-status")); }
+  S.auto = st;
+  $("#auto-on").checked = !!st.enabled;
+  $("#auto-on").disabled = !!st.demo || st.supported === false;
+  $("#auto-run").disabled = false;
+  if (st.time) $("#auto-time").value = st.time;
+  $("#auto-note").textContent = st.demo ? "The demo mailbox can't be tidied on a schedule: run Gmail Cleaner on your own account." : st.supported === false ? (st.reason || "Not available on this system.") : "";
+  const result = st.last_result;
+  const resText = !result ? "–" : typeof result === "string" ? result : result.description || result.summary || (result.error ? "Failed: " + result.error : Object.entries(result).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join(", "));
+  const when = (v) => (!v ? "never" : typeof v === "number" ? `${fmtAgo(v)} (${exact(v)})` : String(v));
+  const rows = [["Status", st.enabled ? `On: ${st.schedule || "every day at " + (st.time || $("#auto-time").value)}` : "Off"], ["Last run", when(st.last_run)], ["Last result", resText]];
+  if (st.enabled && st.account) rows.push(["Account", st.account]);
+  if (st.next_run) rows.push(["Next run", typeof st.next_run === "number" ? exact(st.next_run) : String(st.next_run)]);
+  fill($("#auto-status"), rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
+}
+async function setAutomation(enabled) {
+  const sw = $("#auto-on");
+  if (enabled && !(await ask("Turn on daily tidying?", [h("p", {}, "Installs a daily background job (systemd user timer) that syncs and runs your retention rules. You can turn it off any time."),
+    h("p", { class: "muted small" }, `It runs at ${$("#auto-time").value} each day, even when this page is closed.`)], "Turn on"))) { sw.checked = false; return; }
+  try { await api("automation", { enabled, time: $("#auto-time").value }); toast(enabled ? "Daily tidying is on" : "Daily tidying is off"); }
+  catch (e) { sw.checked = !enabled; toast(e.message); }
+  loadAutomation();
+}
+async function runAutomationNow() {
+  const r = await runJob(api("automation/run", {}));
+  if (r) toast(r.description || "Tidied: synced and ran the retention rules");
+  loadAutomation();
+}
+
+// ---------- history: undo everything from today ----------
+async function undoToday() {
+  let d;
+  try { d = await api("history/undo_today", { dry_run: true }); } catch (e) { return toast(e.message); }
+  if (!d.count) return toast("Nothing from today can be undone");
+  if (!(await ask("Undo everything from today?", [h("div", { class: "plan-count" }, fmtN(d.count), h("small", {}, d.count === 1 ? "step" : "steps")),
+    h("p", { class: "plan-desc" }, `${plural(d.emails, "email")} go back to where they were, newest step first.`),
+    h("ul", { class: "plan-notes" }, d.actions.slice(0, 8).map((a) => h("li", {}, a.detail)), d.actions.length > 8 ? h("li", {}, `and ${d.actions.length - 8} more`) : null),
+    h("p", { class: "muted small" }, "Unsubscribes and folder changes aren't undone.")], "Undo all", true))) return;
+  const r = await runJob(api("history/undo_today", {}));
+  if (r) toast(r.description + (r.failed.length ? `; ${r.failed.length} couldn't be undone` : ""));
+  refreshHistory();
+}
+
 // ---------- wiring ----------
 applyTheme(localStorage.getItem("gc-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
 $("#theme-btn").onclick = () => {
@@ -1669,6 +2200,8 @@ $$(".tabs button").forEach((b) => b.onclick = () => {
   if (S.tab === "filter" && !S.fl.res) runFilter();
   if (S.tab === "cleanup") loadCleanup();
   if (S.tab === "folders") loadFolderPage();
+  if (S.tab === "rules") loadRuleSuggestions();
+  if (S.tab === "triage" && !S.tg.loaded) loadTriage();
   renderBulk();
   closeMenu();
 });
@@ -1817,6 +2350,39 @@ $$("#filter-table .sort").forEach((b) => b.onclick = () => {
 $("#fl-save").onclick = saveView;
 $("#fl-rule").onclick = filterRule;
 $("#fl-export").onclick = () => download("filter/export", { spec: S.fl.spec }, "filtered-emails.csv");
+
+// suggestions, the folder panel, the command bar, triage, automation, undo all
+$("#rs-ai").onchange = (e) => { S.rs.ai = e.target.checked; S.rs.list = []; loadRuleSuggestions(); };
+$("#org-rules").onclick = goSuggestedRules;
+$("#ai-picks-triage").onclick = () => showTab("triage");
+$("#ai-picks-rules").onclick = goSuggestedRules;
+$("#lg-safe").onclick = () => { const ids = renderSafeButton(); if (ids.length) planApply({ kind: "trash", target: { ids } }); };
+$("#fp-close").onclick = () => $("#fp-dlg").close();
+$("#fp-back").onclick = fpBack;
+$("#fp-dlg").addEventListener("click", (e) => { if (e.target === $("#fp-dlg")) $("#fp-dlg").close(); });  // a click on the backdrop
+$("#cmd-open").onclick = openCommand;
+$("#cmd-form").addEventListener("submit", (e) => { e.preventDefault(); runCommand(); });
+$("#cmd-input").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  if (S.cmd && S.cmd.text === $("#cmd-input").value.trim() && $("#cmd-go")) return $("#cmd-go").click();  // Enter again: go
+  runCommand();
+});
+$("#cmd-dlg").addEventListener("click", (e) => { if (e.target === $("#cmd-dlg")) $("#cmd-dlg").close(); });
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); return openCommand(); }
+  if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !inField(e.target) && !document.querySelector("dialog[open]")) { e.preventDefault(); return openCommand(); }
+  triageKeys(e);
+});
+$("#fl-describe-go").onclick = describeFilter;
+$("#fl-describe").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); describeFilter(); } });
+$("#tg-undo").onclick = triageUndo;
+$("#tg-reset").onclick = resetTriage;
+$("#auto-btn").onclick = openAutomation;
+$("#auto-on").onchange = (e) => setAutomation(e.target.checked);
+$("#auto-time").onchange = () => { if ($("#auto-on").checked) api("automation", { enabled: true, time: $("#auto-time").value }).then(loadAutomation).catch((e) => toast(e.message)); };
+$("#auto-run").onclick = runAutomationNow;
+$("#h-undo-today").onclick = undoToday;
 
 // start
 renderToggles();

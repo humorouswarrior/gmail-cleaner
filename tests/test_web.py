@@ -1102,7 +1102,7 @@ def test_archive_trash_folders_and_includes_in_a_browser(app, monkeypatch):
         assert b.js("document.querySelector('#fd-tree [data-folder=\"Browser/Nested\"]')") is None
         b.js("document.querySelector('#fd-tree [data-folder=\"Browser\"] .caret').click()")
         b.js("document.querySelector('#fd-tree [data-folder=\"Browser\"] .more-btn').click()")
-        assert b.js("document.querySelectorAll('.fd-menu button').length") == 6
+        assert b.js("document.querySelectorAll('.fd-menu button').length") == 7
         b.js("document.body.click()")
         b.js("document.querySelector('#fd-tree [data-folder=\"Browser\"] button[aria-label^=Rename]').click()")
         assert "also renames 2 sub-folders" in b.js("document.querySelector('#fd-tree .fd-edit').textContent")
@@ -1129,3 +1129,398 @@ def test_archive_trash_folders_and_includes_in_a_browser(app, monkeypatch):
             c.job("/api/trash/restore", {"ids": rest})
         proc.terminate()
         shutil.rmtree(prof, ignore_errors=True)
+
+
+# ---------- suggestions, the folder panel, plain-English commands, triage, automation, undo all ----------
+
+
+def _ensure_folder(c, name):
+    if not any(f["name"] == name for f in c.ok("/api/folders/manage")["folders"]):
+        c.job("/api/folders/run", {"op": "create", "name": name})
+
+
+def _delete_folders(c, prefix):
+    ids = [x["id"] for x in c.ok("/api/folders/manage")["folders"] if x["name"] == prefix or x["name"].startswith(prefix + "/")]
+    if ids:
+        c.job("/api/folders/run", {"op": "delete_many", "ids": ids, "force": True})
+
+
+def _cleanup_rules(c, before):
+    for r in c.ok("/api/rules")["rules"]:
+        if r["id"] not in before:
+            c.ok("/api/rules/delete", {"id": r["id"]})
+
+
+def test_rule_suggestions_one_click_set_up(app):
+    c, acc, srv = app
+    before = {r["id"] for r in c.ok("/api/rules")["rules"]}
+    folders_before = {f["name"] for f in c.ok("/api/folders/manage")["folders"]}
+    filters_before = len(acc.gmail.list_filters()) if hasattr(acc.gmail, "list_filters") else None
+    r = c.ok("/api/suggestions/rules?ai=0")
+    assert r["ai"] is False and r["suggestions"]
+    s = next(x for x in r["suggestions"] if x["rule"]["match"] == "sender" and x["rule"]["folder"])
+    for k in ("id", "title", "why", "source", "confidence", "affects", "rule"):
+        assert k in s
+    try:
+        res = c.job("/api/suggestions/rules/apply", {"id": s["id"]})
+        assert res["rule_id"] and res["filter_id"]
+        rules = c.ok("/api/rules")["rules"]
+        new = [x for x in rules if x["id"] not in before]
+        assert [(x["pattern"], x["folder"]) for x in new] == [(s["rule"]["pattern"], s["rule"]["folder"])]
+        assert new[0]["filter_id"] == res["filter_id"]  # its Gmail filter was created
+        if filters_before is not None:
+            assert len(acc.gmail.list_filters()) == filters_before + 1
+        # the mail already there was filed now, and that step is in History (undoable)
+        if res.get("applied") and res["applied"].get("changed"):
+            assert any(a["id"] == res["applied"]["action_id"] and a["undoable"] for a in c.ok("/api/history")["actions"])
+            c.job("/api/undo", {"action_id": res["applied"]["action_id"]})
+        # a sender with a rule isn't suggested again
+        assert s["rule"]["pattern"] not in [x["rule"]["pattern"] for x in c.ok("/api/suggestions/rules")["suggestions"]]
+        # an unknown id: a clear 404
+        code, j, _ = c.call("/api/suggestions/rules/apply", {"id": "nope"})
+        assert code == 404 and "refresh" in j["error"]
+    finally:
+        _cleanup_rules(c, before)
+        if s["rule"]["folder"] not in folders_before:
+            _delete_folders(c, s["rule"]["folder"])
+
+
+def test_rule_suggestions_dismiss_and_undo(app):
+    c, acc, _ = app
+    first = c.ok("/api/suggestions/rules")["suggestions"][0]
+    c.ok("/api/suggestions/rules/dismiss", {"id": first["id"]})
+    after = c.ok("/api/suggestions/rules")
+    assert first["id"] not in [x["id"] for x in after["suggestions"]] and after["dismissed"] == 1
+    assert first["id"] in json.loads(acc.store.get_meta(web.DISMISSED))  # remembered in the store
+    c.ok("/api/suggestions/rules/dismiss", {"id": first["id"], "undo": True})
+    assert first["id"] in [x["id"] for x in c.ok("/api/suggestions/rules")["suggestions"]]
+    assert c.call("/api/suggestions/rules/dismiss", {})[0] == 400
+
+
+def test_rule_suggestions_ask_ai_without_a_model(app, monkeypatch):
+    c, _, _ = app
+    monkeypatch.setattr(web.llm, "available", lambda backend: False)
+    r = c.ok("/api/suggestions/rules?ai=1")
+    assert r["ai"] is True and r["backend"] is None and "Offline" in r["backend_label"] and "No AI model" in r["note"]
+    assert r["suggestions"]  # the activity suggestions are still there
+
+
+def test_rule_suggestions_ask_ai_with_a_fake_model(app, monkeypatch):
+    c, _, _ = app
+    seen = {}
+
+    def fake(store, me, labels, use_ai=False, backend=None, limit=20):
+        seen.update(use_ai=use_ai, backend=backend)
+        out = web.engine("suggest").Suggestions(
+            [{"id": "ai1", "title": "AI idea", "why": "w", "source": "ai", "confidence": "low", "affects": {"existing": 0, "bytes": 0}, "rule": {}}]
+        )
+        out.model = "tiny-model"
+        return out
+
+    monkeypatch.setattr(web.llm, "available", lambda backend: backend == "local")
+    monkeypatch.setattr(web.engine("suggest"), "rule_suggestions", fake)
+    r = c.ok("/api/suggestions/rules?ai=1")
+    assert seen == {"use_ai": True, "backend": "local"}
+    assert r["backend"] == "local" and "tiny-model" in r["backend_label"] and r["suggestions"][0]["source"] == "ai"
+
+
+def test_folder_panel(app):
+    c, acc, _ = app
+    _delete_folders(c, "Panel")
+    _ensure_folder(c, "Panel")
+    p = c.ok("/api/plan", {"kind": "move", "target": {"domain": "megastore.com"}, "label": "Panel/Shop"})
+    res = c.job("/api/apply", {"plan_id": p["plan_id"]})
+    try:
+        f = next(x for x in c.ok("/api/folders/manage")["folders"] if x["name"] == "Panel/Shop")
+        d = c.ok("/api/folders/panel?id=" + f["id"])
+        assert d["folder"]["name"] == "Panel/Shop" and d["folder"]["count"] == p["count"]
+        for k in ("unread", "bytes", "oldest", "newest"):
+            assert k in d["folder"]
+        assert d["folder"]["gmail_url"].startswith("https://mail.google.com/")
+        assert d["top_senders"][0]["from_addr"].endswith("megastore.com") and "gmail_url" in d["top_senders"][0]
+        assert sum(b["count"] for b in d["by_age"]) == d["folder"]["count"]
+        assert isinstance(d["subfolders"], list) and isinstance(d["rules"], list) and isinstance(d["suggestions"], list)
+        parent = next(x for x in c.ok("/api/folders/manage")["folders"] if x["name"] == "Panel")
+        assert [s["name"] for s in c.ok("/api/folders/panel?id=" + parent["id"])["subfolders"]] == ["Panel/Shop"]
+        assert c.call("/api/folders/panel?id=Label_nope")[0] == 404
+        # a folder suggestion's rule goes through suggestions/apply (re-checked by the engine)
+        assert c.call("/api/suggestions/apply", {"suggestion": {"title": "x"}})[0] == 400
+    finally:
+        c.job("/api/undo", {"action_id": res["action_id"]})
+        _delete_folders(c, "Panel")
+
+
+def test_sender_suggestions_and_largest_hints(app):
+    c, _, _ = app
+    r = c.ok("/api/suggestions/senders?addrs=deals@megastore.com,notifications@github.com,nobody@nowhere.example")
+    s = r["suggestions"]
+    assert set(s) == {"deals@megastore.com", "notifications@github.com", "nobody@nowhere.example"}
+    assert s["nobody@nowhere.example"] is None
+    assert s["deals@megastore.com"]["title"] and (s["deals@megastore.com"].get("action") or s["deals@megastore.com"].get("rule"))
+    hints = c.ok("/api/suggestions/largest?limit=100")["hints"]
+    assert hints and {h["hint"] for h in hints.values()} <= {"trash", "keep"}
+    assert all(h["reason"] for h in hints.values())
+
+
+def test_rules_create_from_a_command(app):
+    c, _, _ = app
+    before = {r["id"] for r in c.ok("/api/rules")["rules"]}
+    try:
+        res = c.job("/api/rules/create", {"rule": {"match": "sender", "pattern": "updates@oldforum.net", "folder": "Cmd/Forum", "skip_inbox": True}})
+        assert res["rule_id"] and res["filter_id"]
+        assert any(r["pattern"] == "updates@oldforum.net" and r["folder"] == "Cmd/Forum" for r in c.ok("/api/rules")["rules"])
+        if res.get("applied") and res["applied"].get("action_id"):
+            c.job("/api/undo", {"action_id": res["applied"]["action_id"]})
+    finally:
+        _cleanup_rules(c, before)
+        _delete_folders(c, "Cmd")
+    assert c.call("/api/rules/create", {"rule": {"match": "sender"}})[0] == 400
+
+
+def test_nl_command_and_filter_offline(app, monkeypatch):
+    c, _, _ = app
+    monkeypatch.setattr(web.llm, "default_backend", lambda: "local")
+    r = c.ok("/api/nl/command", {"text": "archive emails from deals@megastore.com older than 30 days", "backend": "offline"})
+    assert r["kind"] == "archive" and r["target"]["filter"]["from"] == "deals@megastore.com" and r["backend"] == "offline"
+    assert "Offline" in r["backend_label"] and r["explanation"]
+    p = c.ok("/api/plan", {"kind": r["kind"], "target": r["target"]})  # what the page does next: the usual preview
+    assert p["count"] > 0
+    f = c.ok("/api/nl/filter", {"text": "big emails from megastore.com older than a year", "backend": "offline"})
+    assert f["spec"]["domain"] == "megastore.com" and f["spec"]["older_than_days"] == 365
+    # no model reachable at all: nl's own fallback, still an answer
+    f2 = c.ok("/api/nl/filter", {"text": "emails from megastore.com"})
+    assert f2["backend"] == "offline" and f2["spec"]["domain"] == "megastore.com"
+    # nonsense: a kind 422 with the reason
+    code, j, _ = c.call("/api/nl/command", {"text": "   "})
+    assert code == 400
+    code, j, _ = c.call("/api/nl/command", {"text": "move everything to", "backend": "offline"})
+    assert code in (200, 422)
+    if code == 422:
+        assert j["error"].startswith("Sorry")
+
+
+def test_nl_command_with_a_fake_model(app, monkeypatch):
+    c, _, _ = app
+    nl = web.engine("nl")
+    asked = {}
+
+    def fake_ask(system, payload, schema, name, backend):
+        asked["backend"] = backend
+        return {
+            "kind": "move",
+            "folder": "Finance",
+            "senders": ["statements@securebank.com"],
+            "always": True,
+            "explanation": "File bank statements in Finance from now on.",
+            "unsure": [],
+            "_model": "fake-7b",
+        }
+
+    monkeypatch.setattr(nl, "_ask", fake_ask)
+    r = c.ok("/api/nl/command", {"text": "always move bank statements to Finance", "backend": "local"})
+    assert asked["backend"] == "local" and r["backend"] == "fake-7b" and "fake-7b" in r["backend_label"]
+    assert r["kind"] == "rule" and r["rule"]["folder"] == "Finance"
+
+    def broken(*a, **k):
+        raise web.llm.LLMError("the model returned nonsense")
+
+    monkeypatch.setattr(nl, "_ask", broken)
+    code, j, _ = c.call("/api/nl/command", {"text": "archive all from deals@megastore.com", "backend": "local"})
+    assert code == 422 and "nonsense" in j["error"]
+
+
+def test_triage_queue_decide_undo_reset(app):
+    c, acc, _ = app
+    q = c.ok("/api/triage/queue?limit=40")
+    assert q["queue"] and q["remaining"] >= len(q["queue"])
+    first = q["queue"][0]
+    for k in ("sender", "name", "count_in_inbox", "unread", "subjects", "suggestion", "options"):
+        assert k in first
+    assert first["gmail_url"].startswith("https://mail.google.com/")
+    try:
+        c.ok("/api/triage/decide", {"sender": first["sender"], "decision": "keep"})
+        assert first["sender"] not in [x["sender"] for x in c.ok("/api/triage/queue?limit=40")["queue"]]
+        c.ok("/api/triage/decide", {"sender": first["sender"], "decision": "undo"})  # Undo: back in the queue
+        assert c.ok("/api/triage/queue?limit=40")["queue"][0]["sender"] == first["sender"]
+        assert c.call("/api/triage/decide", {"sender": first["sender"], "decision": "explode"})[0] == 400
+        assert c.call("/api/triage/decide", {"decision": "keep"})[0] == 400
+        c.ok("/api/triage/decide", {"sender": first["sender"], "decision": "skip"})
+        assert c.ok("/api/triage/reset", {})["reset"] is True
+        assert c.ok("/api/triage/queue?limit=40")["queue"][0]["sender"] == first["sender"]
+    finally:
+        c.ok("/api/triage/reset", {})
+
+
+def test_automation_with_fakes_only(app, monkeypatch):
+    """Never installs anything: every automation call is a fake."""
+    c, acc, _ = app
+    mod = web.engine("automation")
+    state = {"enabled": False, "schedule": None, "calls": []}
+
+    def status(store=None, **kw):
+        st = {"supported": True, "enabled": state["enabled"], "schedule": state["schedule"]}
+        return {**st, "last_run": None, "last_result": None, "unit": "x.timer"}
+
+    def enable(schedule="daily", time="07:30", account=None, **kw):
+        state["calls"].append(("enable", schedule, time, account))
+        state.update(enabled=True, schedule=f"every day at {time}")
+        return status()
+
+    def disable(**kw):
+        state["calls"].append(("disable",))
+        state.update(enabled=False, schedule=None)
+        return status()
+
+    def run(account=None, *, acct=None, tasks=None, progress=None):
+        state["calls"].append(("run", acct.me))
+        return {"ok": True, "summary": "synced (0 new); no old mail to tidy"}
+
+    for name, fn in (("status", status), ("enable", enable), ("disable", disable), ("run", run)):
+        monkeypatch.setattr(mod, name, fn)
+    st = c.ok("/api/automation")
+    assert st["enabled"] is False and st["demo"] is True
+    code, j, _ = c.call("/api/automation", {"enabled": True, "time": "06:15"})
+    assert code == 400 and "demo" in j["error"] and not state["calls"]  # the demo mailbox is never scheduled
+    assert c.call("/api/automation", {"enabled": True, "time": "25:00", "allow_demo": True})[0] == 400
+    st = c.ok("/api/automation", {"enabled": True, "time": "06:15", "allow_demo": True})
+    assert st["enabled"] and st["time"] == "06:15" and state["calls"][-1] == ("enable", "daily", "06:15", acc.me)
+    st = c.ok("/api/automation", {"enabled": False})
+    assert not st["enabled"] and state["calls"][-1] == ("disable",)
+    assert c.job("/api/automation/run", {})["ok"] is True and state["calls"][-1] == ("run", acc.me)
+
+
+def test_undo_all_from_today(app):
+    c, acc, _ = app
+    for sender in ("updates@oldforum.net", "digest@medium-like.com"):
+        p = c.ok("/api/plan", {"kind": "label", "label": "UndoToday", "target": {"senders": [sender]}})
+        c.job("/api/apply", {"plan_id": p["plan_id"]})
+    dry = c.ok("/api/history/undo_today", {"dry_run": True})
+    assert dry["count"] >= 2 and dry["emails"] > 0
+    ids = [a["id"] for a in dry["actions"]]
+    assert ids == sorted(ids, reverse=True)  # newest first
+    res = c.job("/api/history/undo_today", {})
+    assert res["undone"] == dry["count"] and res["failed"] == []
+    assert not any(a["undoable"] for a in c.ok("/api/history")["actions"] if a["id"] in ids)
+    assert not _rows(acc, "SELECT id FROM messages WHERE labels LIKE ?", "% " + lid(acc, "UndoToday") + " %")
+    assert c.call("/api/history/undo_today", {})[0] == 400  # nothing left
+
+
+@pytest.mark.skipif(not BROWSER, reason="no Chromium-family browser found")
+def test_suggestions_triage_and_command_bar_in_a_browser(app):
+    c, acc, _ = app
+    _delete_folders(c, "Browse")
+    _ensure_folder(c, "Browse")
+    p = c.ok("/api/plan", {"kind": "move", "target": {"domain": "megastore.com"}, "label": "Browse/MegaStore"})
+    moved = c.job("/api/apply", {"plan_id": p["plan_id"]})
+    proc, prof, b = _start_browser()
+    try:
+        b.send("Emulation.setDeviceMetricsOverride", width=1400, height=900, deviceScaleFactor=1, mobile=False)
+        b.send("Page.navigate", url=c.url + "/")
+        b.wait("document.querySelectorAll('#wins .win').length > 2")
+        b.wait("!document.querySelector('#ai-picks').classList.contains('hidden') && document.querySelector('#ai-picks .win-nums .v') !== null", 20)
+        # Folders: click a folder's name, the panel opens with its numbers, senders and suggestions
+        b.js("document.querySelector('.tabs button[data-tab=folders]').click()")
+        b.wait("document.querySelector('#fd-tree [data-folder=\"Browse/MegaStore\"] .fd-name') !== null", 20)
+        b.js("document.querySelector('#fd-tree [data-folder=\"Browse/MegaStore\"] .fd-name').click()")
+        b.wait("document.querySelector('#fp-dlg').open && document.querySelectorAll('#fp-body .fp-senders li').length > 0", 20)
+        assert b.js("document.querySelector('#fp-title').textContent") == "Browse/MegaStore"
+        assert b.js("document.querySelectorAll('#fp-body .fp-cards .card').length") == 4
+        assert "Move to sub-folder" in b.js("document.querySelector('#fp-body .fp-senders').textContent")
+        _shots(b, "folder-panel", full=False)
+        # a suggestion's Apply opens the usual preview over the panel
+        if b.js("document.querySelectorAll('#fp-body .fp-sugg-go').length"):
+            b.js(
+                "[...document.querySelectorAll('#fp-body .sugg')].find(s => /unread|Archive/.test(s.textContent))"
+                "?.querySelector('.fp-sugg-go')?.click(); 'ok'"
+            )
+            time.sleep(0.5)
+            if b.js("document.querySelector('#dlg').open"):
+                b.js("document.querySelector('#dlg-cancel').click()")
+        b.js("document.querySelector('#fp-close').click()")
+        b.wait("!document.querySelector('#fp-dlg').open", 5)
+        # and from the ⋯ menu: Organize this folder
+        b.js("document.querySelector('#fd-tree [data-folder=\"Browse\"] .more-btn').click()")
+        b.js("[...document.querySelectorAll('.fd-menu button')].find(x => x.textContent.includes('Organize this folder')).click()")
+        b.wait("document.querySelector('#fp-dlg').open && document.querySelector('#fp-title').textContent === 'Browse'", 10)
+        b.wait("document.querySelector('#fp-body .fp-sub') !== null", 20)
+        b.js("document.querySelector('#fp-body .fp-sub').click()")  # into the sub-folder, with Back
+        b.wait(
+            "document.querySelector('#fp-title').textContent === 'Browse/MegaStore'"
+            " && !document.querySelector('#fp-back').classList.contains('hidden')",
+            10,
+        )
+        b.js("document.querySelector('#fp-close').click()")
+        # Rules: suggested rules on top, with source badges and one-click Set up
+        b.js("document.querySelector('.tabs button[data-tab=rules]').click()")
+        b.wait("document.querySelectorAll('#rs-list .sugg').length > 2", 20)
+        assert "affects" in b.js("document.querySelector('#rs-list .sugg').textContent")
+        assert "From your activity" in b.js("document.querySelector('#rs-list').textContent")
+        _shots(b, "suggested-rules")
+        # Senders: the one-click chips
+        b.js("document.querySelector('.tabs button[data-tab=senders]').click()")
+        b.wait("document.querySelectorAll('#senders-table .ss-chip').length > 2", 20)
+        # Largest: hints and Trash all likely-safe
+        b.js("document.querySelector('.tabs button[data-tab=largest]').click()")
+        b.wait("document.querySelectorAll('#largest-table .lg-hint').length > 0", 20)
+        if not b.js("document.querySelector('#lg-safe').classList.contains('hidden')"):
+            b.js("document.querySelector('#lg-safe').click()")
+            b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg .plan-count') !== null", 10)
+            b.js("document.querySelector('#dlg-cancel').click()")
+            b.wait("!document.querySelector('#dlg').open", 5)
+        _shots(b, "largest-hints", full=False)
+        # Triage: one card, keys decide, the inline confirm, Undo
+        b.js("document.querySelector('.tabs button[data-tab=triage]').click()")
+        b.wait("document.querySelector('#tg-card .tg-card') !== null", 20)
+        assert b.js("document.querySelector('#tg-count').textContent").startswith("1 of")
+        first = b.js("document.querySelector('#tg-card .tg-card').dataset.sender")
+        key = "document.dispatchEvent(new KeyboardEvent('keydown', {key: '%s', bubbles: true})); 'ok'"
+        b.js(key % "a")
+        b.wait("document.querySelector('#tg-card .tg-confirm') !== null", 10)
+        _shots(b, "triage")
+        b.js(key % "Escape")
+        b.wait("document.querySelector('#tg-card .tg-confirm') === null", 5)
+        b.js(key % "k")
+        b.wait("document.querySelector('#tg-count').textContent.startsWith('2 of')", 10)
+        assert b.js("document.querySelector('#tg-card .tg-card').dataset.sender") != first
+        b.js("document.querySelector('#tg-undo').click()")
+        b.wait(f"document.querySelector('#tg-card .tg-card').dataset.sender === {json.dumps(first)}", 10)
+        # the command bar: "/" opens it; the parsed command shows its explanation and a Preview
+        b.js("document.querySelector('.tabs button[data-tab=wins]').click()")
+        b.js(key % "/")
+        b.wait("document.querySelector('#cmd-dlg').open", 5)
+        b.js("{ const i = document.querySelector('#cmd-input'); i.value = 'archive emails from deals@megastore.com older than 30 days'; } 'ok'")
+        b.js("document.querySelector('#cmd-input').dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true})); 'ok'")
+        b.wait("document.querySelector('#cmd-go') !== null", 20)
+        assert "Archive" in b.js("document.querySelector('#cmd-res .cmd-k').textContent")
+        assert b.js("document.querySelector('#cmd-res .cmd-expl').textContent")
+        _shots(b, "command", full=False)
+        b.js("document.querySelector('#cmd-go').click()")
+        b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg .plan-count') !== null", 10)
+        b.js("document.querySelector('#dlg-cancel').click()")
+        b.wait("!document.querySelector('#dlg').open", 5)
+        # Ctrl+K too; a sentence it can't use is answered kindly
+        b.js("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'k', ctrlKey: true, bubbles: true})); 'ok'")
+        b.wait("document.querySelector('#cmd-dlg').open", 5)
+        b.js("document.querySelector('#cmd-dlg').close()")
+        # Filter: Describe it fills the builder
+        b.js("document.querySelector('.tabs button[data-tab=filter]').click()")
+        b.js("{ const i = document.querySelector('#fl-describe'); i.value = 'emails from megastore.com older than a year'; } 'ok'")
+        b.js("document.querySelector('#fl-describe-go').click()")
+        b.wait("document.querySelector('#fl-domain').value === 'megastore.com' && document.querySelector('#fl-older').value === '365'", 20)
+        # Keep it tidy: the dialog shows the status; the demo can't be scheduled
+        b.js("document.querySelector('#auto-btn').click()")
+        b.wait("document.querySelector('#auto-dlg').open && document.querySelector('#auto-status dt') !== null", 10)
+        assert b.js("document.querySelector('#auto-on').disabled") is True
+        b.js("document.querySelector('#auto-dlg').close()")
+        # History: Undo all from today asks first
+        b.js("document.querySelector('.tabs button[data-tab=history]').click()")
+        b.js("document.querySelector('#h-undo-today').click()")
+        b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg .plan-count') !== null", 10)
+        b.js("document.querySelector('#dlg-cancel').click()")
+        assert b.errors() == []
+    finally:
+        proc.terminate()
+        shutil.rmtree(prof, ignore_errors=True)
+        c.ok("/api/triage/reset", {})
+        c.job("/api/undo", {"action_id": moved["action_id"]})
+        _delete_folders(c, "Browse")

@@ -182,6 +182,7 @@ class App:
         self.plans: dict[str, tuple[float, actions.Plan]] = {}
         self.lock = threading.Lock()  # guards self.jobs and the claimed keys
         self.pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="gc-job")
+        self.rule_sugg: dict[str, dict] = {}  # the suggested rules last shown, by id (one-click set-up finds them here)
 
     @property
     def g(self):
@@ -446,6 +447,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 502)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except Exception as e:  # an engine's own error (NLError, …) is the request's fault; anything else is ours
+            if type(e).__module__.startswith("gmail_cleaner.") and type(e).__name__.endswith("Error"):
+                return self._json({"error": str(e)}, 400)
+            traceback.print_exc()
+            self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
 
 def _int(q: dict, k: str, default: int = 0) -> int:
@@ -1247,7 +1253,343 @@ def api_trash_restore(app: App, q, b):
     return job.as_dict()
 
 
+# ---------- suggestions, plain-English commands, triage, automation (engines: suggest, nl, triage, automation) ----------
+
+
+def engine(name: str):
+    """One of the optional engines (gmail_cleaner.suggest, nl, triage, automation), or a clear 503 without it."""
+    try:
+        return importlib.import_module("gmail_cleaner." + name)
+    except ImportError as e:
+        raise ApiError(503, f"this version doesn't have {name} yet") from e
+
+
+def _engine_errors(*mods) -> tuple:
+    """The engine's own error classes (NLError, SuggestError, …) next to the usual ones, to answer them as a 400."""
+    extra = tuple(v for m in mods for k, v in vars(m).items() if k.endswith("Error") and isinstance(v, type) and issubclass(v, Exception))
+    return ENGINE_ERRORS + extra
+
+
+DISMISSED = "dismissed_rule_suggestions"
+
+
+def _dismissed(app: App) -> list[str]:
+    try:
+        v = json.loads(app.store.get_meta(DISMISSED) or "[]")
+    except ValueError:
+        return []
+    return [str(x) for x in v] if isinstance(v, list) else []
+
+
+def _ai_backend(want: str | None = None) -> tuple[str | None, str]:
+    """The AI backend to use (the one asked for, else the default) if it answers; else None, the offline fallback."""
+    want = want if want in ("local", "cloud") else llm.default_backend()
+    try:
+        if llm.available(want):
+            return want, {"local": "Local model", "cloud": "Cloud model"}[want]
+    except Exception:  # an unreachable server is "not available", never an error
+        pass
+    return None, "Offline (no AI model answering)"
+
+
+def api_rule_suggestions(app: App, q, b):
+    """Suggested rules, learnt from the mailbox (and, with ai=1, from the AI model too); dismissed ones left out."""
+    mod = engine("suggest")
+    use_ai = q.get("ai") in ("1", "true")
+    backend, used = _ai_backend(q.get("backend")) if use_ai else (None, "")
+    rows = mod.rule_suggestions(app.store, app.acc.me, app.label_names(), use_ai=bool(backend), backend=backend, limit=min(_int(q, "limit", 20), 50))
+    note = getattr(rows, "note", None) or (
+        "No AI model is answering (see AI settings); these come from your mailbox activity." if use_ai and not backend else ""
+    )
+    model = getattr(rows, "model", None)
+    gone = set(_dismissed(app))
+    rows = [r for r in rows or [] if str(r.get("id")) not in gone]
+    with app.lock:
+        app.rule_sugg = {str(r["id"]): r for r in rows}
+    label = (used + (f" ({model})" if model else "")) if use_ai else ""
+    return {"suggestions": rows, "ai": use_ai, "backend": backend, "backend_label": label, "note": note, "dismissed": len(gone)}
+
+
+def _find_rule_suggestion(app: App, sid: str) -> dict:
+    found = getattr(app, "rule_sugg", {}).get(sid)
+    if found:
+        return found
+    for r in engine("suggest").rule_suggestions(app.store, app.acc.me, app.label_names()) or []:
+        if str(r.get("id")) == sid:
+            return r
+    raise ApiError(404, "that suggestion is gone (the mailbox changed); refresh the list")
+
+
+def _add_rule_from(app: App, rule: dict) -> dict:
+    days = rule.get("retention_days")
+    return organize.add_rule(
+        app.g,
+        app.store,
+        str(rule.get("match") or "sender"),
+        str(rule.get("pattern") or ""),
+        rule.get("folder") or None,
+        skip_inbox=bool(rule.get("skip_inbox", True)),
+        mark_read=bool(rule.get("mark_read")),
+        retention_days=int(days) if days else None,
+        retention_action=(rule.get("retention_action") or None) if days else None,
+    )
+
+
+def _rule_keys(app: App, rule: dict) -> set[str]:
+    match, pattern = str(rule.get("match") or "sender"), str(rule.get("pattern") or "")
+    if match == "domain":
+        return sender_keys(actions.senders_in_domain(app.store, pattern)) | {"d:" + pattern.lower().lstrip("@")}
+    return {"q:" + pattern} if match == "query" else sender_keys([pattern])
+
+
+def api_rule_suggestion_apply(app: App, q, b):
+    """One-click set-up of a suggested rule (its Gmail filter, and the mail already matching filed now), as a job."""
+    sid = str(b.get("id", ""))
+    s = _find_rule_suggestion(app, sid)
+    mod = engine("suggest")
+    rule = s.get("rule") or {}
+
+    def run(job):
+        r = mod.apply_rule_suggestion(app.g, app.store, s)
+        with app.lock:
+            getattr(app, "rule_sugg", {}).pop(sid, None)
+        return r
+
+    keys = {"rules"} if rule.get("match") == "folder" else _rule_keys(app, rule) | {"rules"}
+    return app.start("rule", f"Set up: {s.get('title') or rule.get('pattern')}", run, keys=keys).as_dict()
+
+
+def api_suggestion_apply(app: App, q, b):
+    """Set up a rule suggestion given whole ({suggestion: {...rule}}: the folder panel's and sender chips'), as a job.
+    suggest.apply_rule_suggestion checks it again against the mailbox first."""
+    s = b.get("suggestion")
+    if not isinstance(s, dict) or not isinstance(s.get("rule"), dict):
+        raise ApiError(400, "that suggestion has no rule to set up")
+    mod = engine("suggest")
+    rule = s["rule"]
+    keys = {"rules"} if rule.get("match") == "folder" else _rule_keys(app, rule)
+    return app.start(
+        "rule", f"Set up: {s.get('title') or rule.get('pattern')}", lambda j: mod.apply_rule_suggestion(app.g, app.store, s), keys=keys
+    ).as_dict()
+
+
+def api_rule_suggestion_dismiss(app: App, q, b):
+    sid = str(b.get("id", "")).strip()
+    if not sid:
+        raise ApiError(400, "which suggestion?")
+    ids = _dismissed(app)
+    if b.get("undo"):
+        ids = [x for x in ids if x != sid]
+    elif sid not in ids:
+        ids = (ids + [sid])[-500:]
+    app.store.set_meta(DISMISSED, json.dumps(ids))
+    return {"dismissed": ids}
+
+
+def api_rule_create(app: App, q, b):
+    """Create a rule given as {rule: {match, pattern, folder, ...}} (a suggestion's or a plain-English command's), as a job."""
+    rule = b.get("rule")
+    if not isinstance(rule, dict) or not str(rule.get("pattern") or "").strip():
+        raise ApiError(400, "the rule needs something to match")
+    label = f"Rule: {rule['pattern']} → {rule.get('folder') or 'no folder'}"
+    return app.start("rule", label, lambda j: _add_rule_from(app, rule), keys=_rule_keys(app, rule)).as_dict()
+
+
+def api_folder_panel(app: App, q, b):
+    """Everything about one folder: numbers, sub-folders, top senders, ages, its rules and suggestions."""
+    lid_ = q.get("id", "")
+    labels = app.label_names()
+    if lid_ not in labels:
+        raise ApiError(404, "no such folder")
+    d = engine("suggest").folder_panel(app.store, app.acc.me, lid_, labels)
+    f = d.setdefault("folder", {"id": lid_, "name": labels[lid_]})
+    f.setdefault("name", labels[lid_])
+    f["gmail_url"] = folder_url(app.acc.me, f["name"])
+    for s in d.get("top_senders") or []:
+        addr = s.get("from_addr") or s.get("sender") or s.get("address")
+        if addr:
+            s.setdefault("from_addr", addr)
+            s.setdefault("gmail_url", insights.gmail_link(app.acc.me, f"from:{addr} label:{f['name']}"))
+    return d
+
+
+def api_sender_suggestions(app: App, q, b):
+    """One suggestion per sender for the rows on screen: {addr: suggestion or null}."""
+    mod = engine("suggest")
+    addrs = [a.strip().lower() for a in (q.get("addrs") or "").split(",") if a.strip()][:200]
+    labels = app.label_names()
+    out = {}
+    for a in addrs:
+        try:
+            out[a] = mod.sender_suggestion(app.store, app.acc.me, a, labels)
+        except _engine_errors(mod):
+            out[a] = None
+    return {"suggestions": out}
+
+
+def api_largest_hints(app: App, q, b):
+    mod = engine("suggest")
+    rows = mod.largest_suggestions(app.store, app.acc.me, limit=min(_int(q, "limit", 100), 500)) or []
+    return {"hints": {r["id"]: {"hint": r.get("hint"), "reason": r.get("reason", "")} for r in rows if r.get("id") and r.get("hint")}}
+
+
+def _nl(app: App, b: dict, fn_name: str) -> dict:
+    """nl.parse_command / parse_filter: the default AI model if one answers, else nl's own offline parser."""
+    nl = engine("nl")
+    text = str(b.get("text", "")).strip()
+    if not text:
+        raise ApiError(400, "type what you'd like to do")
+    backend = b.get("backend") if b.get("backend") in ("local", "cloud", "offline") else None
+    try:
+        r = getattr(nl, fn_name)(text, app.label_names(), backend=backend, store=app.store, me=app.acc.me)
+    except nl.NLError as e:
+        raise ApiError(422, f"Sorry, I couldn't work that out: {e}") from e
+    except llm.LLMError as e:
+        raise ApiError(422, f"The AI model didn't manage that ({e}). Try again, or pick Offline in AI settings.") from e
+    via = str(r.get("via") or "")
+    label = "Offline: the built-in reader (no AI model answering)" if via == "offline" else f"AI model: {via}" if via else ""
+    return {**r, "backend": via, "backend_label": label, "note": ""}
+
+
+def api_nl_command(app: App, q, b):
+    r = _nl(app, b, "parse_command")
+    if r.get("target") and isinstance(r["target"], dict) and r["target"].get("filter") is not None and r["target"]["filter"].get("label"):
+        r["target"]["filter"] = app.resolve_spec(r["target"]["filter"])  # folder names → ids, as the Filter page expects
+    return r
+
+
+def api_nl_filter(app: App, q, b):
+    r = _nl(app, b, "parse_filter")
+    if isinstance(r.get("spec"), dict) and r["spec"].get("label"):
+        r["spec"] = app.resolve_spec(r["spec"])
+    return r
+
+
+def api_triage_queue(app: App, q, b):
+    mod = engine("triage")
+    rows = mod.queue(app.store, app.acc.me, app.label_names(), limit=min(_int(q, "limit", 40), 200)) or []
+    for r in rows:
+        r["gmail_url"] = insights.gmail_link(app.acc.me, f"from:{r['sender']} in:inbox")
+    left = mod.remaining(app.store, app.acc.me) if hasattr(mod, "remaining") else len(rows)
+    return {"queue": rows, "remaining": left}
+
+
+TRIAGE_DECISIONS = ("keep", "archive", "unsubscribe", "move", "trash", "skip", "undo")
+
+
+def api_triage_decide(app: App, q, b):
+    """Record a decision for a sender; with run (unsubscribe only, the others go through plan → apply), act on it."""
+    mod = engine("triage")
+    sender, decision = str(b.get("sender", "")).strip().lower(), str(b.get("decision", ""))
+    if not sender:
+        raise ApiError(400, "which sender?")
+    if decision not in TRIAGE_DECISIONS:
+        raise ApiError(400, f"decide one of {', '.join(TRIAGE_DECISIONS[:-1])}")
+    out = {"sender": sender, "decision": decision}
+    if decision == "undo":  # forget the decision, so the sender comes back to the queue
+        fn = getattr(mod, "undecide", None) or getattr(mod, "forget", None)
+        if fn:
+            out["result"] = fn(app.store, sender)
+        else:
+            mod.decisions(app.store)  # makes sure its table exists
+            with app.store.db() as c:
+                out["result"] = {"forgotten": c.execute("DELETE FROM triage_decisions WHERE sender=?", (sender,)).rowcount}
+        return out
+    if b.get("run") and decision == "unsubscribe":
+        out["unsubscribe"] = app.quick(lambda: actions.unsubscribe(app.store, sender), keys=sender_keys([sender]))
+    out["result"] = mod.decide(app.store, sender, decision)
+    return out
+
+
+def api_triage_reset(app: App, q, b):
+    return {"reset": True, "result": engine("triage").reset(app.store)}
+
+
+def _call(fn, **kw):
+    """Call fn with the keyword arguments it takes (the automation engine's signatures are its own)."""
+    params = inspect.signature(fn).parameters
+    if any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        return fn(**kw)
+    return fn(**{k: v for k, v in kw.items() if k in params})
+
+
+def api_automation(app: App, q, b):
+    mod = engine("automation")
+    st = dict(_call(mod.status, store=app.store) or {})
+    m = re.search(r"(\d{1,2}:\d{2})", str(st.get("schedule") or ""))
+    st.setdefault("time", m.group(1).zfill(5) if m else None)
+    return {**st, "demo": app.acc.demo}
+
+
+def api_automation_set(app: App, q, b):
+    """Turn the daily tidy-up on (a systemd user timer: sync, then the retention rules) or off."""
+    mod = engine("automation")
+    when = str(b.get("time") or "07:00")
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", when):
+        raise ApiError(400, "time is HH:MM, e.g. 07:00")
+    if b.get("enabled"):
+        if app.acc.demo and not b.get("allow_demo"):
+            raise ApiError(400, "the demo mailbox can't be tidied on a schedule: run gmail-cleaner on your own account")
+        _call(mod.enable, schedule="daily", time=when, account=app.acc.me)
+    else:
+        _call(mod.disable)
+    return api_automation(app, q, b)
+
+
+def api_automation_run(app: App, q, b):
+    mod = engine("automation")
+    return app.start(
+        "tidy", "Tidy now: sync and retention", lambda j: _call(mod.run, acct=app.acc, progress=j.say), keys={"sync", "retention"}, count_ids=False
+    ).as_dict()
+
+
+def _today_start() -> float:
+    t = time.localtime()
+    return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def api_undo_today(app: App, q, b):
+    """Undo every undoable step taken today, newest first, as one job. GET-style dry run with {dry_run: true}."""
+    since = _today_start()
+    todo = [a for a in app.store.actions(1000) if a["at"] >= since and a["undoable"]]
+    if b.get("dry_run"):
+        return {"count": len(todo), "emails": sum(a["count"] for a in todo), "actions": [{"id": a["id"], "detail": a["detail"]} for a in todo]}
+    if not todo:
+        raise ApiError(400, "nothing from today can be undone")
+    total = sum(a["count"] for a in todo) or None
+
+    def run(job):
+        done, failed = [], []
+        for a in todo:  # newest first: store.actions is newest first
+            try:
+                actions.undo(app.g, app.store, a["id"])
+                done.append(a["id"])
+            except ENGINE_ERRORS + (GmailError,) as e:
+                failed.append({"id": a["id"], "detail": a["detail"], "error": str(e)})
+        return {"undone": len(done), "failed": failed, "description": f"Undid {len(done)} step{'' if len(done) == 1 else 's'} from today"}
+
+    keys = {f"undo:{a['id']}" for a in todo}
+    return app.start("undo", f"Undo all from today ({len(todo)} step{'' if len(todo) == 1 else 's'})", run, keys=keys, total=total).as_dict()
+
+
 ROUTES = {
+    ("GET", "suggestions/rules"): api_rule_suggestions,
+    ("POST", "suggestions/rules/apply"): api_rule_suggestion_apply,
+    ("POST", "suggestions/rules/dismiss"): api_rule_suggestion_dismiss,
+    ("POST", "suggestions/apply"): api_suggestion_apply,
+    ("GET", "suggestions/senders"): api_sender_suggestions,
+    ("GET", "suggestions/largest"): api_largest_hints,
+    ("POST", "rules/create"): api_rule_create,
+    ("GET", "folders/panel"): api_folder_panel,
+    ("POST", "nl/command"): api_nl_command,
+    ("POST", "nl/filter"): api_nl_filter,
+    ("GET", "triage/queue"): api_triage_queue,
+    ("POST", "triage/decide"): api_triage_decide,
+    ("POST", "triage/reset"): api_triage_reset,
+    ("GET", "automation"): api_automation,
+    ("POST", "automation"): api_automation_set,
+    ("POST", "automation/run"): api_automation_run,
+    ("POST", "history/undo_today"): api_undo_today,
     ("GET", "folders/manage"): api_folders_manage,
     ("POST", "folders/run"): api_folders_run,
     ("GET", "archive/summary"): api_archive_summary,

@@ -610,6 +610,172 @@ def cmd_classify(args):
     say(dim("See the suggestions with: gmail-cleaner senders   (or gmail-cleaner organize)"))
 
 
+# ---------- commands: plain-English commands, triage, autopilot ----------
+
+
+def _label_names(acct) -> dict[str, str]:
+    return {lab["id"]: lab["name"] for lab in acct.gmail.labels()}
+
+
+def cmd_ask(args):
+    from . import filters, nl
+
+    acct = account(args)
+    labels = _label_names(acct)
+    text = " ".join(args.text)
+    try:
+        c = nl.parse_command(text, labels, args.backend, store=acct.store, me=acct.me)
+    except nl.NLError as e:
+        raise CLIError(str(e)) from e
+    if args.json and args.dry_run:
+        return emit_json(c)
+    say(bold("Understood: ") + c["explanation"] + dim(f"  ({c['via']})"))
+    for u in c["unsure"]:
+        say(dim(f"  unsure: {u}"))
+    if c["kind"] == "filter":
+        res = filters.run(acct.store, acct.me, c["target"]["filter"], limit=args.limit)
+        say(f"{insights._n(res['total'], 'email')} match.")
+        for m in res["rows"]:
+            say(f"  {day(m['date'])}  {m['from_addr'][:40]:40}  {(m['subject'] or '')[:70]}")
+        return None
+    if c["kind"] == "rule":
+        r = c["rule"]
+        say(bold("Rule: ") + f"{r['match']} {r['pattern']} -> {r['folder'] or '(no folder)'}" + (" (skips the inbox)" if r["skip_inbox"] else ""))
+        if args.dry_run:
+            return say(dim("Dry run: nothing changed."))
+        if not confirm("Add this rule (it also files the matching mail already there)?", args.yes):
+            return say("Cancelled.")
+        res = organize.add_rule(acct.gmail, acct.store, **r)
+        return say(f"Rule {res['rule_id']} added: {res['description']}.")
+    p = nl.to_plan(acct.gmail, acct.store, acct.me, c, labels)
+    show_plan(p)
+    if not p.ids:
+        return say("Nothing to do.")
+    if args.dry_run:
+        return say(dim("Dry run: nothing changed."))
+    if not confirm(f"Apply to {insights._n(len(p.ids), 'message')}?", args.yes):
+        return say("Cancelled.")
+    r = actions.apply(acct.gmail, acct.store, p)
+    say(f"Done: {insights._n(r['changed'], 'message')}. Undo with: gmail-cleaner undo {r['action_id']}")
+
+
+def _triage_apply(acct, opt: dict, folder: str | None) -> str:
+    a = opt.get("action")
+    if not a:
+        return "kept"
+    sender = a["target"]["senders"][0]
+    if a["kind"] == "unsubscribe":
+        r = actions.unsubscribe(acct.store, sender)
+        extra = "" if r.get("ok") else f" (finish at {r.get('url') or r.get('mailto')})"
+        p = actions.plan(acct.store, "archive", [sender])
+        n = actions.apply(acct.gmail, acct.store, p)["changed"] if p.ids else 0
+        return f"unsubscribed{extra}; archived {n}"
+    p = actions.plan(acct.store, a["kind"], [sender], label=folder if a["kind"] == "move" else None)
+    if not p.ids:
+        return "nothing to change"
+    r = actions.apply(acct.gmail, acct.store, p)
+    return f"{a['kind']}: {insights._n(r['changed'], 'message')} (undo: gmail-cleaner undo {r['action_id']})"
+
+
+def cmd_triage(args):
+    from . import triage
+
+    acct = account(args)
+    if args.reset:
+        n = triage.reset(acct.store)
+        return say(f"Forgot {insights._n(n, 'decision')}: every inbox sender is back in the queue.")
+    q = triage.queue(acct.store, acct.me, _label_names(acct), limit=args.limit)
+    if args.json or not sys.stdin.isatty():
+        if args.json:
+            return emit_json(q)
+        for e in q:
+            say(f"{e['count_in_inbox']:5}  {e['sender'][:45]:45}  {e['suggestion']['title']}")
+        return None
+    if not q:
+        return say("Inbox triage: nothing left. (gmail-cleaner triage --reset to start over)")
+    for i, e in enumerate(q, 1):
+        say("")
+        say(bold(f"[{i}/{len(q)}] {e['name'] or e['sender']}") + dim(f"  {e['sender']}"))
+        say(f"  {insights._n(e['count_in_inbox'], 'email')} in the inbox, {e['unread']} unread; newest {day(e['newest'])}")
+        for s in e["subjects"]:
+            say(dim(f"    {s[:90]}"))
+        if e["ai"]:
+            say(dim(f"  AI: {e['ai']['summary']}"))
+        say(f"  Suggested: {e['suggestion']['title']}" + (dim(f" ({e['suggestion']['why']})") if e["suggestion"].get("why") else ""))
+        keys = {o["key"]: o for o in e["options"]}
+        menu = "  ".join(f"[{o['key']}] {o['label']}" for o in e["options"]) + "  [s] Skip  [q] Quit"
+        while True:
+            try:
+                k = input(f"  {menu}: ").strip().lower()[:1]
+            except EOFError:
+                k = "q"
+            if k == "q":
+                return say("Stopped. Decisions so far are remembered.")
+            if k == "s":
+                break
+            if k in keys:
+                opt, folder = keys[k], keys[k].get("folder")
+                if k == "m" and not folder:
+                    folder = input("  Folder: ").strip()
+                    if not folder:
+                        continue
+                    organize.valid_folder(folder)
+                say("  " + _triage_apply(acct, opt, folder))
+                triage.decide(acct.store, e["sender"], opt["decision"])
+                break
+    say("")
+    say("Done with this batch. Run gmail-cleaner triage again for the next senders.")
+
+
+def cmd_autopilot(args):
+    from . import automation
+
+    acct = account(args)
+    tasks = tuple(t.strip() for t in args.tasks.split(",") if t.strip())
+    if set(tasks) - set(automation.TASKS):
+        raise CLIError(f"--tasks takes: {', '.join(automation.TASKS)}")
+    r = automation.run(acct=acct, tasks=tasks)
+    if args.json:
+        emit_json(r)
+    else:
+        say(("Autopilot: " if r["ok"] else "Autopilot (with errors): ") + r["summary"])
+    if not r["ok"]:
+        raise CLIError("; ".join(r["errors"]))
+
+
+def cmd_automation(args):
+    from . import automation
+
+    try:
+        if args.state == "on":
+            email = args.account
+            if args.demo:
+                raise CLIError("the autopilot works on a signed-in account, not the demo")
+            st = automation.enable(args.schedule, args.time, email)
+            return say(
+                f"Autopilot on: {st['schedule']} for {st['account']} (sync, then your retention rules). Turn off: gmail-cleaner automation off"
+            )
+        if args.state == "off":
+            automation.disable()
+            return say("Autopilot off: the timer is stopped and removed.")
+        store = None
+        email = args.account or auth.current_email()
+        if email and not args.demo:
+            from .store import Store
+
+            store = Store.for_account(email)
+        st = automation.status(store)
+    except automation.AutomationError as e:
+        raise CLIError(str(e)) from e
+    if args.json:
+        return emit_json(st)
+    if not st["supported"]:
+        return say(f"Autopilot unavailable: {st['reason']}")
+    say(f"Autopilot: {'on, ' + st['schedule'] + ' for ' + str(st['account']) if st['enabled'] else 'off'}")
+    if st["last_result"]:
+        say(f"Last run {day(st['last_run'])}: {st['last_result'].get('summary', '')}")
+
+
 # ---------- commands: web ----------
 
 
@@ -771,6 +937,23 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--min", type=int, default=2)
     p.add_argument("-y", "--yes", action="store_true")
 
+    p = cmd("ask", cmd_ask, "say it in plain English: 'archive all from news@shop.com older than a year'")
+    p.add_argument("text", nargs="+")
+    p.add_argument("--backend", choices=["local", "cloud", "offline"], help="the model (default: your AI settings; offline = built-in reader)")
+    p.add_argument("--limit", type=int, default=20, help="for 'show ...': emails to list")
+    p.add_argument("--dry-run", action="store_true", help="preview only")
+    p.add_argument("--json", action="store_true", help="with --dry-run: what was understood, as JSON")
+    p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    p = listing(cmd("triage", cmd_triage, "go through the inbox one sender at a time: keep, archive, unsubscribe, move, trash"))
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--reset", action="store_true", help="forget earlier decisions")
+    p = listing(cmd("autopilot", cmd_autopilot, "one autopilot pass now: sync, then the retention rules"))
+    p.add_argument("--tasks", default="sync,retention", help="comma-separated: sync, retention")
+    p = listing(cmd("automation", cmd_automation, "turn the daily autopilot on or off (Linux, systemd user timer)"))
+    p.add_argument("state", choices=["on", "off", "status"], nargs="?", default="status")
+    p.add_argument("--schedule", choices=["daily", "weekly", "hourly"], default="daily")
+    p.add_argument("--time", default="07:30", help="HH:MM (daily and weekly)")
+
     for name, fn, help_ in (("serve", cmd_serve, "the web app (on 127.0.0.1)"), ("demo", cmd_demo, "the web app on a synthetic mailbox")):
         p = cmd(name, fn, help_)
         p.add_argument("--port", type=int, default=8770)
@@ -779,7 +962,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from . import llm
+    from . import automation, llm, nl, triage
 
     args = parser().parse_args(argv)
     try:
@@ -787,7 +970,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except auth.AuthError as e:
         print(f"gmail-cleaner: {e}\nSee docs/SETUP-GOOGLE.md to connect your Gmail account.", file=sys.stderr)
-    except (CLIError, actions.ActionError, organize.OrganizeError, llm.LLMError) as e:
+    except (CLIError, actions.ActionError, organize.OrganizeError, llm.LLMError, nl.NLError, automation.AutomationError, triage.TriageError) as e:
         print(f"gmail-cleaner: {e}", file=sys.stderr)
     except GmailError as e:
         print(f"gmail-cleaner: {e}", file=sys.stderr)

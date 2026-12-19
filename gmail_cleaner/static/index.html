@@ -46,6 +46,10 @@
   <symbol id="i-info" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M12 11v5M12 8h.01"/></symbol>
   <symbol id="i-folders" viewBox="0 0 24 24"><path d="M7 7.5A1.5 1.5 0 0 1 8.5 6H12l2 2h5.5A1.5 1.5 0 0 1 21 9.5v7a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 7 16.5zM4 10v8.5A1.5 1.5 0 0 0 5.5 20H17"/></symbol>
   <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/></symbol>
+  <symbol id="i-cards" viewBox="0 0 24 24"><path d="M7 4h12.5A1.5 1.5 0 0 1 21 5.5v10a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 15.5v-10A1.5 1.5 0 0 1 7 4M3 8v11a1.5 1.5 0 0 0 1.5 1.5H17"/></symbol>
+  <symbol id="i-command" viewBox="0 0 24 24"><path d="M4 17l6-5-6-5M12 19h8"/></symbol>
+  <symbol id="i-wand" viewBox="0 0 24 24"><path d="M4 20 15 9M14 4v2M19 9h2M17.5 5.5l1.5-1.5M18 13l1.5 1.5M10 4.5 11 6"/></symbol>
+  <symbol id="i-timer" viewBox="0 0 24 24"><path d="M10 2h4M12 14l3-3M12 22a8 8 0 1 0 0-16 8 8 0 0 0 0 16"/></symbol>
   <symbol id="i-mail" viewBox="0 0 24 24"><path d="M4.5 5h15A1.5 1.5 0 0 1 21 6.5v11a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5v-11A1.5 1.5 0 0 1 4.5 5M3.5 6.5 12 13l8.5-6.5"/></symbol>
 </svg>
 
@@ -72,6 +76,7 @@
 
       <nav class="tabs nav" role="tablist" aria-label="Pages">
         <button data-tab="wins" class="on" role="tab"><svg class="i"><use href="#i-spark"/></svg><span>Quick wins</span></button>
+        <button data-tab="triage" role="tab"><svg class="i"><use href="#i-cards"/></svg><span>Triage</span></button>
         <button data-tab="senders" role="tab"><svg class="i"><use href="#i-users"/></svg><span>Senders</span></button>
         <button data-tab="filter" role="tab"><svg class="i"><use href="#i-filter"/></svg><span>Filter</span></button>
         <button data-tab="organize" role="tab"><svg class="i"><use href="#i-folder"/></svg><span>Organize</span></button>
@@ -86,6 +91,7 @@
         <ul id="views-nav"></ul>
       </div>
       <div class="side-foot">
+        <button id="auto-btn" class="nav-btn"><svg class="i"><use href="#i-timer"/></svg><span>Keep it tidy</span></button>
         <button id="ai-settings-btn" class="nav-btn"><svg class="i"><use href="#i-sliders"/></svg><span>AI settings</span></button>
         <button id="theme-btn" class="nav-btn" title="Light / dark" aria-label="Switch theme"><svg class="i"><use href="#i-moon"/></svg><span id="theme-label">Dark mode</span></button>
       </div>
@@ -93,6 +99,8 @@
   </aside>
 
   <div class="main-col">
+    <div class="cmdbar"><button id="cmd-open" class="cmd-open" type="button" aria-haspopup="dialog" aria-keyshortcuts="/ Control+K">
+      <svg class="i"><use href="#i-wand"/></svg><span class="cmd-ph">Tell me what to do, e.g. “archive LinkedIn emails older than 3 months”</span><kbd>/</kbd></button></div>
     <div id="jobtray" class="jobtray" role="status" aria-live="polite"></div>
     <div id="demo-banner" class="banner hidden"><svg class="i"><use href="#i-info"/></svg>Demo mailbox: synthetic mail on a fake Gmail server. Nothing here touches a real account.</div>
 
@@ -101,6 +109,14 @@
       <section id="tab-wins" class="tab">
         <div class="page-head"><div><h1>Quick wins</h1><p>The biggest clean-ups in this mailbox, largest first. Each opens a preview; nothing changes until you confirm, and everything can be undone from History.</p></div></div>
         <section id="overview" class="cards" aria-label="Overview"></section>
+        <div id="ai-picks" class="win ai-picks">
+          <div class="win-row">
+            <span class="win-ic"><svg class="i"><use href="#i-spark"/></svg></span>
+            <div class="win-main"><h3>AI picks</h3><p id="ai-picks-text">Go through your biggest inbox senders one at a time, or set up rules suggested from how you handle your mail.</p></div>
+            <div class="win-nums"></div>
+            <div class="win-acts"><button id="ai-picks-triage" class="btn primary" type="button">Triage</button><button id="ai-picks-rules" class="btn" type="button">Suggested rules</button></div>
+          </div>
+        </div>
         <div id="wins" class="wins"></div>
         <div id="wins-empty" class="empty hidden"><svg class="i"><use href="#i-check"/></svg><b>Nothing obvious to clean up</b><span>Sync first if you haven't, or browse Senders.</span></div>
         <div class="panel storage-panel">
@@ -111,6 +127,14 @@
             <div><h3>Top domains</h3><div id="st-domains" class="bars"></div></div>
           </div>
         </div>
+      </section>
+
+      <!-- TRIAGE -->
+      <section id="tab-triage" class="tab hidden">
+        <div class="page-head"><div><h1>Triage</h1><p>Your biggest inbox senders, one at a time. Decide with a key: <kbd>K</kbd> keep, <kbd>A</kbd> archive, <kbd>U</kbd> unsubscribe, <kbd>M</kbd> move, <kbd>T</kbd> trash, <kbd>S</kbd> skip.</p></div>
+          <div class="page-actions"><button id="tg-undo" class="btn" disabled><svg class="i"><use href="#i-undo"/></svg>Undo last</button><button id="tg-reset" class="btn ghost">Start over</button></div></div>
+        <div class="tg-progress"><span id="tg-count" class="muted small"></span><span class="tg-track"><i id="tg-bar"></i></span></div>
+        <div id="tg-card" class="tg-wrap"></div>
       </section>
 
       <!-- SENDERS -->
@@ -152,6 +176,11 @@
             <button id="fl-export" class="btn"><svg class="i"><use href="#i-download"/></svg>Export CSV</button>
           </div></div>
         <div class="panel builder" id="fl-builder">
+          <div class="b-row describe">
+            <label class="search grow"><svg class="i"><use href="#i-wand"/></svg><input id="fl-describe" placeholder="Describe it: big emails from LinkedIn older than a year" aria-label="Describe the emails in plain English"></label>
+            <button id="fl-describe-go" class="btn sm" type="button">Fill in</button>
+          </div>
+          <div id="fl-describe-res" class="describe-res hidden" role="status"></div>
           <div class="b-row">
             <label>From <input id="fl-from" data-k="from" placeholder="name or address"></label>
             <label>Domain <input id="fl-domain" data-k="domain" placeholder="example.com"></label>
@@ -192,7 +221,7 @@
         <div class="page-head"><div><h1>Organize</h1><p>Folders, moving mail between them, and a suggested structure learnt from how you already file.</p></div>
           <div class="page-actions"><button id="st-load" class="btn primary"><svg class="i"><use href="#i-spark"/></svg>Suggest folders</button></div></div>
         <div class="panel" id="structure-panel">
-          <div class="panel-head"><h2>Suggested structure</h2><span class="muted small">Edit folder names, untick senders, then apply.</span></div>
+          <div class="panel-head"><h2>Suggested structure</h2><span class="muted small">Edit folder names, untick senders, then apply.</span><span class="spacer"></span><button id="org-rules" class="linkish" type="button">Auto-file suggested rules →</button></div>
           <div id="structure"><p class="muted small">Click <b>Suggest folders</b> to see where each sender's mail could go and why.</p></div>
           <div id="st-actions" class="row hidden">
             <label class="check"><input id="st-skip" type="checkbox" checked> Take filed mail out of the inbox</label>
@@ -231,6 +260,13 @@
       <section id="tab-rules" class="tab hidden">
         <div class="page-head"><div><h1>Rules</h1><p>File existing mail now and new mail through a Gmail filter, with optional clean-up after a number of days.</p></div>
           <div class="page-actions"><button id="ret-preview" class="btn">Preview clean-up</button></div></div>
+        <div class="panel" id="rs-panel">
+          <div class="panel-head"><h2>Suggested rules</h2><span class="muted small">From how you already handle your mail. One click sets each up; the mail already matching is filed too (and can be undone).</span>
+            <span class="spacer"></span><span id="rs-backend" class="muted small"></span>
+            <label class="switch sm" title="Ask the AI model (AI settings) for more ideas"><input id="rs-ai" type="checkbox" role="switch"><span class="track-sw" aria-hidden="true"></span>Ask AI for more</label></div>
+          <div id="rs-note" class="muted small hidden"></div>
+          <div id="rs-list" class="sugg-list"></div>
+        </div>
         <div class="panel">
           <div class="panel-head"><h2>Add a rule</h2></div>
           <form id="rule-form" class="form grid-form">
@@ -283,6 +319,8 @@
           <label>Larger than <input id="lg-min" type="number" min="0" step="0.5" class="num" placeholder="0"> MB</label>
           <label>Older than <input id="lg-older" type="number" min="0" class="num" placeholder="0"> days</label>
           <span id="lg-summary" class="muted"></span>
+          <span class="spacer"></span>
+          <button id="lg-safe" class="btn danger hidden" type="button"><svg class="i"><use href="#i-trash"/></svg><span>Trash all likely-safe</span></button>
         </div>
         <div class="table-wrap"><table class="grid" id="largest-table"><thead><tr><th class="cb"><input type="checkbox" id="lg-sel-all" aria-label="Select all"></th><th>Subject</th><th>From</th><th class="r">Size</th><th>Date</th><th class="r"><span class="sr">Actions</span></th></tr></thead><tbody></tbody></table></div>
         <div id="largest-empty" class="empty hidden"><svg class="i"><use href="#i-drive"/></svg><b>Nothing this large</b><span>Lower the size or age limits.</span></div>
@@ -323,7 +361,8 @@
 
       <!-- HISTORY -->
       <section id="tab-history" class="tab hidden">
-        <div class="page-head"><div><h1>History</h1><p>Everything done to this mailbox, with the emails it touched. Most steps can be undone.</p></div></div>
+        <div class="page-head"><div><h1>History</h1><p>Everything done to this mailbox, with the emails it touched. Most steps can be undone.</p></div>
+          <div class="page-actions"><button id="h-undo-today" class="btn"><svg class="i"><use href="#i-undo"/></svg>Undo all from today</button></div></div>
         <div class="toolbar">
           <label>Kind <select id="h-kind"><option value="">Everything</option><option value="archive">Archive</option><option value="trash">Trash</option><option value="move">Move</option><option value="label">Label</option><option value="read">Mark read</option><option value="filter">Filter</option><option value="unsubscribe">Unsubscribe</option><option value="structure">Structure</option><option value="rule">Rule</option></select></label>
           <label>When <select id="h-days"><option value="">Any time</option><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option></select></label>
@@ -381,6 +420,35 @@
     <div class="ai-default"><span>Use by default</span><div class="seg" id="ai-default" role="radiogroup" aria-label="Default backend"><button type="button" data-b="local">Local</button><button type="button" data-b="cloud">Cloud</button></div></div>
     <p class="note"><svg class="i"><use href="#i-shield"/></svg><span>Local keeps everything on this machine. Cloud sends sender names and addresses, a few subject lines and Gmail's short previews to the provider; never full emails or attachments. The key is stored on this machine (readable only by you) and never shown again.</span></p>
     <div class="dlg-actions"><button value="cancel" class="btn ghost" id="ai-cancel" formnovalidate>Close</button><button type="button" class="btn primary" id="ai-save">Save</button></div>
+  </form>
+</dialog>
+
+<!-- the folder panel: everything about one folder, with suggestions -->
+<dialog id="fp-dlg" class="drawer" aria-labelledby="fp-title">
+  <div class="fp-head"><div class="fp-title-wrap"><button id="fp-back" class="icon-btn hidden" type="button" aria-label="Back to the parent folder" title="Back"><svg class="i rot90"><use href="#i-chevron"/></svg></button>
+    <svg class="i"><use href="#i-folder"/></svg><h3 id="fp-title"></h3></div>
+    <button id="fp-close" class="icon-btn" type="button" aria-label="Close" title="Close (Esc)"><svg class="i"><use href="#i-x"/></svg></button></div>
+  <div id="fp-body" class="fp-body"></div>
+</dialog>
+
+<!-- the command bar: plain English in, a preview or a rule out -->
+<dialog id="cmd-dlg" class="cmd-dlg" aria-label="Command">
+  <form method="dialog" id="cmd-form">
+    <div class="cmd-in"><svg class="i"><use href="#i-wand"/></svg><input id="cmd-input" autocomplete="off" spellcheck="false" placeholder="archive LinkedIn emails older than 3 months" aria-label="What would you like to do?"><kbd>Enter</kbd></div>
+    <div id="cmd-res" class="cmd-res"></div>
+  </form>
+</dialog>
+
+<!-- keep it tidy automatically -->
+<dialog id="auto-dlg" aria-labelledby="auto-title">
+  <form method="dialog" id="auto-form">
+    <h3 id="auto-title">Keep it tidy automatically</h3>
+    <p class="muted small">Once a day, sync the mailbox and run your rules' clean-up periods (archive or trash after N days). Off until you turn it on.</p>
+    <div class="auto-row"><label class="switch"><input id="auto-on" type="checkbox" role="switch"><span class="track-sw" aria-hidden="true"></span>Tidy every day at</label>
+      <input id="auto-time" type="time" value="07:00" aria-label="Time of day"></div>
+    <div id="auto-note" class="muted small"></div>
+    <dl id="auto-status" class="auto-status"></dl>
+    <div class="dlg-actions"><button value="cancel" class="btn ghost" formnovalidate>Close</button><button type="button" id="auto-run" class="btn"><svg class="i"><use href="#i-sync"/></svg>Run now</button></div>
   </form>
 </dialog>
 
