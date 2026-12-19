@@ -44,10 +44,14 @@ def quick_wins(store: Store, me: str) -> list[dict]:
     now = int(time.time())
     rows = sender_rows(store, me, min_count=1, limit=5000)
     safe = [r for r in rows if not (r["protected"] or r["you_wrote_to"])]
+    # never offer to unsubscribe from or trash statements, regulatory alerts, receipts or security mail
+    disposable = [r for r in safe if r["category"] not in ("finance", "security", "receipts", "important")]
     wins: list[dict] = []
 
     # 1. mailing lists you don't read
-    ignored = [r for r in safe if r["has_unsubscribe"] and r["n"] >= 5 and r["read_rate"] < 0.25 and r["newest"] and r["newest"] >= now - 365 * DAY]
+    ignored = [
+        r for r in disposable if r["has_unsubscribe"] and r["n"] >= 5 and r["read_rate"] < 0.25 and r["newest"] and r["newest"] >= now - 365 * DAY
+    ]
     if ignored:
         wins.append(
             {
@@ -63,7 +67,7 @@ def quick_wins(store: Store, me: str) -> list[dict]:
         )
 
     # 2. mailing lists that went quiet more than a year ago
-    dead = [r for r in safe if r["has_unsubscribe"] and r["newest"] and r["newest"] < now - 365 * DAY]
+    dead = [r for r in disposable if r["has_unsubscribe"] and r["newest"] and r["newest"] < now - 365 * DAY]
     if dead:
         wins.append(
             {
@@ -106,6 +110,24 @@ def quick_wins(store: Store, me: str) -> list[dict]:
                 "bytes": 0,
                 "senders": [r["from_addr"] for r in noisy],
                 "action": {"kind": "archive", "senders": [r["from_addr"] for r in noisy]},
+            }
+        )
+
+    # 4b. financial and regulatory mail in the inbox: kept, but filed into a Finance folder
+    money = [r for r in safe if r["category"] == "finance" and r["inbox"]]
+    if money:
+        wins.append(
+            {
+                "id": "finance-to-folder",
+                "title": f"File {_n(sum(r['inbox'] for r in money), 'finance email')} from the inbox into a Finance folder",
+                "detail": "Statements, contract notes and bank or trading alerts from "
+                + ", ".join(r.get("name") or r["from_addr"] for r in money[:4])
+                + (" and others" if len(money) > 4 else "")
+                + ". Nothing is deleted: they move out of the inbox into Finance.",
+                "messages": sum(r["inbox"] for r in money),
+                "bytes": 0,
+                "senders": [r["from_addr"] for r in money],
+                "action": {"kind": "move", "senders": [r["from_addr"] for r in money], "label": "Finance"},
             }
         )
 

@@ -305,7 +305,11 @@ def apply_win(acct, wins, args):
         say(w["title"] + ". " + w["detail"])
         return cmd_largest(argparse.Namespace(**{**vars(args), "limit": 25, "json": False}))
     a = w["action"]
-    p = actions.plan_query(acct.gmail, acct.store, a["kind"], a["query"]) if a.get("query") else actions.plan(acct.store, a["kind"], a["senders"])
+    p = (
+        actions.plan_query(acct.gmail, acct.store, a["kind"], a["query"], label=a.get("label"))
+        if a.get("query")
+        else actions.plan(acct.store, a["kind"], a["senders"], label=a.get("label"))
+    )
     unsub = w.get("unsubscribe") and args.unsubscribe
     show_plan(p)
     if unsub:

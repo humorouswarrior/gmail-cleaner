@@ -190,6 +190,28 @@ def synthetic_mailbox(mb: Mailbox | None = None, seed: int = 7, now: float | Non
                 labels=["CATEGORY_UPDATES", "INBOX"],
                 record=False,
             )
+    for d in spread(30, 400):  # an unread, list-like regulatory sender: must never be offered for unsubscribe or trash
+        mb.add(
+            "ecas@cdslstatement.com",
+            "Your Consolidated Account Statement (eCAS)",
+            name="CDSL",
+            date=d,
+            size=40_000,
+            labels=["CATEGORY_UPDATES", "UNREAD", "INBOX"],
+            unsub=f"{unsub_base}/u/ecas@cdslstatement.com",
+            record=False,
+        )
+    for d in spread(12, 400):
+        mb.add(
+            "no-reply@accounts.google.com",
+            "Security alert",
+            name="Google",
+            date=d,
+            size=12_000,
+            labels=["CATEGORY_UPDATES", "UNREAD", "INBOX"],
+            unsub=f"{unsub_base}/u/no-reply@accounts.google.com",
+            record=False,
+        )
     for d in spread(60, 900):
         mb.add(
             "statements@securebank.com",

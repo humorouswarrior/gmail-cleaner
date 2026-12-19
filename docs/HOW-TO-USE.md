@@ -40,7 +40,7 @@ gmail-cleaner auth
 gmail-cleaner sync
 ```
 
-The first sync reads every message's headers (not the bodies). Google limits each user to 6,000 quota units a minute by default, and each header read costs 5, so the tool reads about 6 a second to stay well clear: roughly 30 minutes per 10,000 emails. You can stop and restart it; emails already read are kept. If your Google Cloud project has a higher quota, go faster with `GMAIL_CLEANER_RATE=15 gmail-cleaner sync`. If Gmail refuses anyway, the tool pauses and slows down by itself. Later syncs only fetch what changed since the last one, usually in seconds. To start with part of the mailbox:
+The first sync reads every message's headers (not the bodies). Google limits each user to 6,000 quota units a minute by default, and each header read costs 5, so the tool reads about 4 a second (what a real account sustained): roughly 45 minutes per 10,000 emails. You can stop and restart it; emails already read are kept. If your Google Cloud project has a higher quota, go faster with `GMAIL_CLEANER_RATE=15 gmail-cleaner sync`. If Gmail refuses anyway, the tool pauses and slows down by itself. Later syncs only fetch what changed since the last one, usually in seconds. To start with part of the mailbox:
 
 ```bash
 gmail-cleaner sync --limit 5000                 # the newest 5,000 messages

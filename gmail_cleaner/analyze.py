@@ -14,6 +14,36 @@ AUTOMATED = re.compile(r"^(no-?reply|do-?not-?reply|notifications?|alerts?|news(
 RECEIPT = re.compile(r"\b(receipt|invoice|order|payment|statement|booking|ticket|confirmation|bill)\b", re.I)
 DAY = 86400
 
+# Financial and regulatory senders: statements, contract notes, tax documents, trade and bank alerts. They're often
+# unopened (and often carry unsubscribe links), but they matter later, so they are never suggested for unsubscribe or
+# trash: keep, or file out of the inbox. Found on a real mailbox, where the "lists you don't open" quick win swept up
+# CDSL eCAS statements, NSE/BSE alerts and mutual-fund registrars along with the promotions.
+FINANCE_DOMAIN = re.compile(
+    r"(^|\.)(cdsl\w*|nsdl\w*|camsonline|kfintech|karvy|nse\.co|nseindia|bseindia|sebi|incometax|gst|epfindia|"
+    r"groww|zerodha|upstox|indmoney|angelone|paytmmoney|kuvera|icicidirect|hdfcsec|kotaksecurities|"
+    r"[a-z]*bank[a-z]*|[a-z]*mf|[a-z]*amc|[a-z]*mutualfund|[a-z]*life|[a-z]*insurance|lic(india)?|policybazaar)\.",
+    re.I,
+)
+FINANCE_TEXT = re.compile(
+    r"\b(statement|contract note|demat|e-?cas|portfolio|mutual fund|sip|nav|folio|dividend|tax|tds|form 16|"
+    r"transaction alert|account alert|credit card|debit card|loan|emi|insurance|policy|premium|bank)\b",
+    re.I,
+)
+SECURITY = re.compile(r"\b(security alert|new sign-?in|sign-?in attempt|verification code|password|2-step|account access)\b", re.I)
+SECURITY_SENDERS = re.compile(r"^(no-?reply@accounts\.google\.com|google-noreply@google\.com|noreply-accounts@google\.com)$", re.I)
+
+
+def is_security(r: dict) -> bool:
+    return bool(SECURITY_SENDERS.match(r["from_addr"])) or sum(bool(SECURITY.search(s)) for s in r["subjects"]) >= max(1, len(r["subjects"]) // 2)
+
+
+def is_finance(r: dict) -> bool:
+    domain = r.get("domain") or r["from_addr"].split("@")[-1]
+    if FINANCE_DOMAIN.search(domain + "."):
+        return True
+    text = " ".join([r.get("name") or ""] + r["subjects"])
+    return len(FINANCE_TEXT.findall(text)) >= 2
+
 
 def overview(store: Store, me: str) -> dict:
     with store.db() as c:
@@ -98,6 +128,14 @@ def classify(r: dict) -> tuple[str, str, str]:
         return "personal", "keep", "you have written to this address"
     if r["starred"]:
         return "important", "keep", f"{r['starred']} starred message" + ("" if r["starred"] == 1 else "s")
+    if is_security(r):
+        return "security", "keep", "account security alerts: keep these"
+    if is_finance(r):
+        return (
+            "finance",
+            "archive" if r["inbox"] else "keep",
+            "financial or regulatory mail (statements, alerts): keep it, but it needn't sit in the inbox",
+        )
     receipts = sum(bool(RECEIPT.search(s)) for s in r["subjects"])
     if receipts >= max(1, len(r["subjects"]) // 2):
         return "receipts", "archive" if r["inbox"] else "keep", "receipts or orders: worth keeping, not in the inbox"

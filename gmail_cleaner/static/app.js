@@ -439,7 +439,7 @@ function showTab(name) { $$(".tabs button").find((b) => b.dataset.tab === name).
 function reviewWin(w) {
   if (!w.action) return showTab("largest");
   const target = w.action.query ? { query: w.action.query } : { senders: w.action.senders };
-  planApply({ kind: w.action.kind, target }, { unsubscribe: w.unsubscribe ? w.senders : null });
+  planApply({ kind: w.action.kind, target, label: w.action.label || null }, { unsubscribe: w.unsubscribe ? w.senders : null });
 }
 function bars(el, rows, label, value) {
   const max = Math.max(1, ...rows.map(value));

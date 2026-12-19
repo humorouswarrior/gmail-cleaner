@@ -141,3 +141,31 @@ def test_rate_limit_detection():
     assert is_rate_limit(403, _FlakySession.QUOTA)
     assert is_rate_limit(403, '{"error": {"errors": [{"reason": "userRateLimitExceeded"}]}}')
     assert not is_rate_limit(403, "Request had insufficient authentication scopes.")
+
+
+def test_statements_and_security_mail_are_never_offered_for_trash(env):  # noqa: F811
+    """Found on a real mailbox: unread statements and alerts with unsubscribe links were in the "lists you don't open"."""
+    _, _, store = env
+    wins = {w["id"]: w for w in insights.quick_wins(store, fake.ME)}
+    for wid in ("ignored-lists", "dead-lists"):
+        for s in ("ecas@cdslstatement.com", "no-reply@accounts.google.com", "statements@securebank.com"):
+            assert s not in wins.get(wid, {}).get("senders", []), (wid, s)
+    assert "ecas@cdslstatement.com" in wins["finance-to-folder"]["senders"]
+    assert wins["finance-to-folder"]["action"] == {"kind": "move", "senders": wins["finance-to-folder"]["senders"], "label": "Finance"}
+    from gmail_cleaner import analyze
+
+    rows = {r["from_addr"]: r for r in analyze.senders(store, fake.ME)}
+    assert rows["ecas@cdslstatement.com"]["category"] == "finance" and rows["ecas@cdslstatement.com"]["suggestion"] == "archive"
+    assert rows["no-reply@accounts.google.com"]["category"] == "security" and rows["no-reply@accounts.google.com"]["suggestion"] == "keep"
+    assert rows["deals@megastore.com"]["suggestion"] == "unsubscribe"  # promotions still are
+
+
+def test_finance_quick_win_moves_into_a_folder(env):  # noqa: F811
+    mb, g, store = env
+    w = next(x for x in insights.quick_wins(store, fake.ME) if x["id"] == "finance-to-folder")
+    p = actions.plan(store, w["action"]["kind"], w["action"]["senders"], label=w["action"]["label"])
+    r = actions.apply(g, store, p)
+    fin = next(lab["id"] for lab in mb.labels.values() if lab["name"] == "Finance")
+    assert all(fin in mb.messages[i]["labelIds"] and "INBOX" not in mb.messages[i]["labelIds"] for i in p.ids)
+    actions.undo(g, store, r["action_id"])
+    assert all("INBOX" in mb.messages[i]["labelIds"] for i in p.ids)

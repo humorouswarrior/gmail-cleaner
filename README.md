@@ -59,7 +59,7 @@ gmail-cleaner demo          # try it on a made-up mailbox: no Google account nee
 3. **Connect your Gmail:** create your own free Google OAuth client ([5-minute guide](docs/SETUP-GOOGLE.md)), save it as `~/.config/gmail-cleaner/credentials.json`, then:
    ```bash
    gmail-cleaner auth       # sign in once in the browser
-   gmail-cleaner sync       # read message headers into the local cache (first time: ~30 min per 10,000 emails)
+   gmail-cleaner sync       # read message headers into the local cache (first time: ~45 min per 10,000 emails)
    gmail-cleaner serve      # the web app at http://127.0.0.1:8770
    ```
 
