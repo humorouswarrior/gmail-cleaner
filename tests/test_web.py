@@ -52,7 +52,7 @@ class Client:
     def job(self, path, body):
         j = self.ok(path, body)
         for _ in range(600):
-            if j["status"] != "running":
+            if j["status"] not in ("running", "queued"):
                 break
             time.sleep(0.1)
             j = self.ok("/api/job?id=" + j["id"])
@@ -207,6 +207,61 @@ def test_structure_and_rules(app):
     assert not any(x["id"] == r["rule_id"] for x in c.ok("/api/rules")["rules"])
 
 
+def test_structure_auto_file_per_folder(app):
+    """Auto-filed folders get a rule (and Gmail filter) per sender; the others only have their mail moved."""
+    c, acc, _ = app
+    before = {x["pattern"] for x in c.ok("/api/rules")["rules"]}
+    r = c.job(
+        "/api/structure/apply",
+        {
+            "mapping": {"Auto": ["news@techweekly.io"], "Once": ["offers@travelnow.com"]},
+            "skip_inbox": False,
+            "create_filters": True,
+            "auto_folders": ["Auto"],
+        },
+    )
+    assert r["folders"] == 2 and r["senders"] == 2 and r["rules"] == 1
+    new = {x["pattern"]: x for x in c.ok("/api/rules")["rules"] if x["pattern"] not in before}
+    assert set(new) == {"news@techweekly.io"} and new["news@techweekly.io"]["folder"] == "Auto"
+    c.ok("/api/rules/delete", {"id": new["news@techweekly.io"]["id"]})
+
+
+def test_tidy_folders_merges(app, monkeypatch):
+    c, acc, _ = app
+    for name in ("Tidy/A", "Tidy/B", "Tidy/C"):
+        c.ok("/api/folders/create", {"name": name})
+    ids = {f["name"]: f["id"] for f in c.ok("/api/folders")["folders"]}
+    sugg = [
+        {
+            "into": {"id": ids["Tidy/A"], "name": "Tidy/A"},
+            "merge": [{"id": ids["Tidy/B"], "name": "Tidy/B", "count": 0}, {"id": ids["Tidy/C"], "name": "Tidy/C", "count": 0}],
+            "reason": "similar names",
+            "kind": "similar-names",
+            "score": 0.9,
+        }
+    ]
+    monkeypatch.setattr(web.organize, "suggest_merges", lambda store, me, labels=None: sugg, raising=False)
+    calls = []
+
+    def merge_many(g, store, into, from_ids):
+        calls.append((into, list(from_ids)))
+        for f in from_ids:
+            web.organize.merge_folders(g, store, f, into)
+        return {"moved": 0, "deleted": list(from_ids), "description": "merged"}
+
+    monkeypatch.setattr(web.organize, "merge_many", merge_many, raising=False)
+    m = c.ok("/api/merges")
+    assert m["suggestions"] == sugg and m["folders"] >= 3
+    wins = {w["id"]: w for w in c.ok("/api/wins")["wins"]}
+    assert wins["tidy-folders"]["title"] == "Tidy 3 folders into 1"
+    assert c.call("/api/folders/merge_many", {"groups": []})[0] == 400
+    r = c.job("/api/folders/merge_many", {"groups": [{"into": ids["Tidy/A"], "from": [ids["Tidy/B"], ids["Tidy/C"]]}]})
+    assert r["deleted"] == [ids["Tidy/B"], ids["Tidy/C"]] and calls == [(ids["Tidy/A"], [ids["Tidy/B"], ids["Tidy/C"]])]
+    left = {f["name"] for f in c.ok("/api/folders")["folders"]}
+    assert "Tidy/A" in left and not {"Tidy/B", "Tidy/C"} & left
+    c.ok("/api/folders/delete", {"id": ids["Tidy/A"], "force": True})
+
+
 def test_unsubscribe_filter_protect(app):
     c, acc, _ = app
     r = c.ok("/api/unsubscribe", {"sender": "news@techweekly.io"})
@@ -227,22 +282,234 @@ def test_ai_needs_an_explicit_cloud_choice(app, monkeypatch):
     monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:9/v1")  # nothing listens: the job reports the error
     j = c.ok("/api/ai/classify", {"backend": "local", "limit": 3})
     for _ in range(100):
-        if j["status"] != "running":
+        if j["status"] not in ("running", "queued"):
             break
         time.sleep(0.1)
         j = c.ok("/api/job?id=" + j["id"])
     assert j["status"] == "error" and "local model" in j["error"]
 
 
-def test_one_change_at_a_time(app):
+def _wait(c, jid, timeout=60):
+    for _ in range(timeout * 10):
+        j = c.ok("/api/job?id=" + jid)
+        if j["status"] not in ("running", "queued"):
+            return j
+        time.sleep(0.1)
+    raise AssertionError("job didn't finish")
+
+
+def _slow_gmail(srv, delay=0.3):
+    """Make every Gmail call take a while, so jobs overlap."""
+    g = srv.app.g
+    orig = g._call
+
+    def slow(*a, **kw):
+        time.sleep(delay)
+        return orig(*a, **kw)
+
+    g._call = slow
+    return lambda: setattr(g, "_call", orig)
+
+
+def test_jobs_run_in_parallel_with_progress(app):
     c, _, srv = app
-    srv.app.write.acquire()
+    restore = _slow_gmail(srv)
     try:
-        code, j, _ = c.call("/api/sync", {})
-        assert code == 409 and "busy" in j["error"]
-        assert c.call("/api/folders/create", {"name": "Blocked"})[0] == 409
+        p1 = c.ok("/api/plan", {"kind": "label", "label": "Parallel A", "target": {"senders": ["deals@megastore.com"]}})
+        p2 = c.ok("/api/plan", {"kind": "label", "label": "Parallel B", "target": {"senders": ["notifications@github.com"]}})
+        assert p1["count"] > 0 and p2["count"] > 0
+        j1 = c.ok("/api/apply", {"plan_id": p1["plan_id"]})
+        j2 = c.ok("/api/apply", {"plan_id": p2["plan_id"]})
+        time.sleep(0.15)
+        running = {j["id"]: j for j in c.ok("/api/jobs")["jobs"]}
+        assert {j1["id"], j2["id"]} <= set(running)
+        assert all(running[x]["status"] in ("running", "queued") for x in (j1["id"], j2["id"]))
+        assert sum(running[x]["status"] == "running" for x in (j1["id"], j2["id"])) == 2  # really at the same time
+        for f in ("id", "kind", "label", "done", "total", "percent", "status", "message", "started", "finished"):
+            assert f in running[j1["id"]], f
+        assert running[j1["id"]]["total"] == p1["count"]
+        a, b = _wait(c, j1["id"]), _wait(c, j2["id"])
+        assert a["status"] == b["status"] == "done"
+        assert a["percent"] == 100 and a["done"] == a["total"] == p1["count"]
+        assert {x["id"] for x in c.ok("/api/jobs")["jobs"]} >= {j1["id"], j2["id"]}  # finished jobs are still listed
     finally:
-        srv.app.write.release()
+        restore()
+    for done in (a, b):  # leave the shared mailbox as it was
+        _wait(c, c.ok("/api/undo", {"action_id": done["result"]["action_id"]})["id"])
+
+
+def test_overlapping_jobs_are_refused(app):
+    c, _, srv = app
+    restore = _slow_gmail(srv)
+    try:
+        p1 = c.ok("/api/plan", {"kind": "label", "label": "Overlap", "target": {"senders": ["deals@megastore.com"]}})
+        p2 = c.ok("/api/plan", {"kind": "label", "label": "Overlap 2", "target": {"senders": ["deals@megastore.com", "promo@fashionhub.com"]}})
+        assert p1["count"] > 0
+        j1 = c.ok("/api/apply", {"plan_id": p1["plan_id"]})
+        code, j, _ = c.call("/api/apply", {"plan_id": p2["plan_id"]})
+        assert code == 409 and "busy" in j["error"] and "deals@megastore.com" in j["error"]
+        code, j, _ = c.call("/api/unsubscribe", {"sender": "deals@megastore.com"})
+        assert code == 409
+        s1 = c.ok("/api/sync", {})
+        assert c.call("/api/sync", {})[0] == 409  # one sync at a time
+        done = _wait(c, j1["id"])
+        _wait(c, s1["id"])
+    finally:
+        restore()
+    _wait(c, c.ok("/api/undo", {"action_id": done["result"]["action_id"]})["id"])
+
+
+def test_sync_reports_progress(app):
+    c, acc, _ = app
+    acc.store.delete(sorted(acc.store.known_ids())[:120])  # a full sync fetches these again, with progress
+    j = c.ok("/api/sync", {"full": True})
+    done = _wait(c, j["id"])
+    assert done["status"] == "done" and done["percent"] == 100
+    assert done["total"] and done["done"] == done["total"]
+
+
+def test_unsubscribe_many_is_one_job_with_progress(app):
+    c, _, _ = app
+    j = c.ok("/api/unsubscribe_many", {"senders": ["news@techweekly.io", "hello@designletter.co"]})
+    done = _wait(c, j["id"])
+    assert done["status"] == "done" and done["total"] == 2 and done["done"] == 2
+    assert done["result"]["done"] == 1 and done["result"]["manual"][0]["s"] == "hello@designletter.co"
+
+
+def test_sender_rows_carry_safe_unsubscribe_links(app):
+    c, _, _ = app
+    rows = {r["from_addr"]: r for r in c.ok("/api/senders?min_count=1")["senders"]}
+    for r in rows.values():
+        assert r["unsub_url"] is None or r["unsub_url"].startswith("https://")
+        assert r["unsub_mailto"] is None or r["unsub_mailto"].startswith("mailto:")
+    assert rows["news@techweekly.io"]["unsub_mailto"].startswith("mailto:")
+    d = {x["domain"]: x for x in c.ok("/api/domains")["domains"]}
+    assert d["techweekly.io"]["unsubscribe"][0]["sender"] == "news@techweekly.io"
+
+
+def test_left_alone_panel(app):
+    c, _, _ = app
+    p = c.ok("/api/plan", {"kind": "archive", "target": {"senders": ["statements@securebank.com", "alex.morgan@gmail.com"]}})
+    assert "important" in p["skipped_kinds"] and "people you write to" in p["skipped_kinds"]
+    s = c.ok(f"/api/skipped?plan_id={p['plan_id']}&reason=important")
+    assert s["total"] == 60 and len(s["messages"]) == 60 and s["can_include"]
+    m = s["messages"][0]
+    assert m["important"] and "IMPORTANT" in m["labels"] and m["gmail_url"].startswith("https://mail.google.com/mail/?authuser=")
+    assert m["subject"] and m["from_addr"] == "statements@securebank.com"
+    assert c.ok(f"/api/skipped?plan_id={p['plan_id']}&reason=starred")["total"] == 0
+    p2 = c.ok("/api/plan", {"kind": "archive", "include_important": True, "target": {"senders": ["statements@securebank.com"]}})
+    assert p2["count"] == 60  # "include these too"
+    assert c.call("/api/skipped?plan_id=nope&reason=important")[0] == 410
+
+
+def test_quick_win_with_senders_left_out(app):
+    c, _, _ = app
+    w = next(x for x in c.ok("/api/wins")["wins"] if x["id"] == "ignored-lists")
+    keep = w["senders"][:1]
+    chosen = [s for s in w["senders"] if s not in keep]
+    p = c.ok("/api/plan", {"kind": "trash", "target": {"senders": chosen}})
+    assert keep[0] not in p["senders"] and set(p["senders"]) == set(chosen)
+
+
+def test_plans_for_chosen_emails(app):
+    c, acc, _ = app
+    bank = acc.store.message_ids("statements@securebank.com")[:2]
+    shop = acc.store.message_ids("offers@travelnow.com")[:3]
+    p = c.ok("/api/plan", {"kind": "archive", "include_important": False, "target": {"ids": bank + shop}})
+    assert p["skipped"]["important"] == 2 and "selected" in p["description"]
+    p = c.ok("/api/plan", {"kind": "label", "label": "Chosen", "target": {"ids": shop}})
+    r = c.job("/api/apply", {"plan_id": p["plan_id"]})
+    d = c.ok(f"/api/history/{r['action_id']}")  # history with full details
+    assert d["count"] == 3 and d["messages"][0]["gmail_url"] and d["meta"]["label"] == "Chosen" and d["undoable"]
+    c.job("/api/undo", {"action_id": r["action_id"]})
+    assert c.ok(f"/api/history/{r['action_id']}")["undone_at"]
+    hist = c.ok("/api/history?kind=label")["actions"]
+    assert hist and all(a["kind"] == "label" for a in hist)
+
+
+def test_last_sync_in_status_and_sender_detail(app):
+    c, acc, _ = app
+    st = c.ok("/api/status")
+    assert st["last_sync"] and time.time() - st["last_sync"] < 3600
+    d = c.ok("/api/sender?addr=deals@megastore.com")
+    assert len(d["messages"]) == 50 and d["messages"][0]["gmail_url"] and "unread" in d["messages"][0]
+    assert "recommendation" in d
+
+
+def test_largest_with_filters(app):
+    c, _, _ = app
+    big = c.ok("/api/largest?min_mb=10")
+    assert big["total"] >= 2 and all(m["size"] > 10_000_000 for m in big["messages"])
+    assert c.ok("/api/largest?min_mb=10&older_than_days=500")["total"] < big["total"]
+
+
+def test_filter_page_endpoints(app):
+    c, _, _ = app
+    r = c.ok("/api/filter/run", {"spec": {"from": "megastore", "unread": True}, "sort": "size_desc", "limit": 10})
+    assert r["total"] > 10 and len(r["rows"]) == 10 and r["total_bytes"] > 0
+    assert all(row["unread"] for row in r["rows"]) and r["rows"][0]["size"] >= r["rows"][-1]["size"]
+    assert "from:" in r["gmail_query"] and "is:unread" in r["gmail_query"] and r["unexpressible"] == []
+    assert c.call("/api/filter/run", {"spec": {"larger_mb": "lots"}})[0] == 400  # validated
+    code, raw, h = c.call("/api/filter/export", {"spec": {"from": "megastore"}})
+    assert code == 200 and "attachment" in h["Content-Disposition"] and raw.count(b"\n") > 100
+    c.ok("/api/views/save", {"name": "Shop unread", "spec": {"from": "megastore", "unread": True}})
+    assert any(v["name"] == "Shop unread" for v in c.ok("/api/views")["views"])
+    c.ok("/api/views/delete", {"name": "Shop unread"})
+    assert not any(v["name"] == "Shop unread" for v in c.ok("/api/views")["views"])
+    p = c.ok("/api/plan", {"kind": "label", "label": "Filtered", "target": {"filter": {"from": "megastore"}}})
+    assert p["count"] == 260 and "matching the filter" in p["description"]
+    code, j, _ = c.call("/api/filter/rule", {"spec": {"suggestion": "unsubscribe"}, "folder": "X"})
+    assert code == 400 and "can't be a Gmail rule" in j["error"]
+    res = c.job("/api/filter/rule", {"spec": {"from": "travelnow.com"}, "folder": "Travel deals", "skip_inbox": False})
+    assert res["rule_id"]
+
+
+def test_ai_settings_never_return_the_key(app, tmp_path, monkeypatch):
+    c, _, _ = app
+    from gmail_cleaner import auth as gauth
+
+    monkeypatch.setattr(gauth, "CONFIG_DIR", str(tmp_path))
+    for k in ("LLM_CLOUD_KEY", "LLM_CLOUD_KEY_FILE", "LLM_CLOUD_URL", "LLM_CLOUD_MODEL", "LLM_BACKEND"):
+        monkeypatch.delenv(k, raising=False)
+    s = c.ok("/api/ai/settings")
+    assert s["cloud"]["key_set"] is False
+    s = c.ok("/api/ai/key", {"key": "gsk_secretsecret1234"})
+    assert s["cloud"]["key_set"] and s["cloud"]["key_hint"].endswith("1234")
+    assert "gsk_secretsecret1234" not in json.dumps(s) and "gsk_secretsecret1234" not in json.dumps(c.ok("/api/ai/settings"))
+    assert oct(os.stat(tmp_path / "cloud_key").st_mode & 0o777) == "0o600"
+    assert c.ok("/api/status")["ai"]["cloud"] is True  # the Cloud toggle is enabled once a key is saved
+    s = c.ok("/api/ai/key", {"remove": True})
+    assert s["cloud"]["key_set"] is False
+
+
+def test_accounts_switch_add_remove(app, monkeypatch):
+    c, acc, srv = app
+    assert c.ok("/api/accounts")["demo"] is True  # the demo has no switcher
+    assert c.call("/api/accounts/switch", {"email": "x@example.com"})[0] == 400
+    calls = []
+    other = type(acc)(acc.gmail, acc.store, "other@example.com", demo=False)
+    listed = [{"email": "you@example.com", "current": True}, {"email": "other@example.com", "current": False}]
+    monkeypatch.setattr(web.auth, "accounts", lambda: listed)
+    monkeypatch.setattr(web.auth, "set_current", lambda e: calls.append(("current", e)))
+    monkeypatch.setattr(web.auth, "add_account", lambda open_browser=True: "new@example.com")
+    monkeypatch.setattr(web.auth, "remove_account", lambda e, delete_data=False: calls.append(("remove", e, delete_data)) or True)
+    monkeypatch.setattr(web.core, "open_account", lambda email=None, interactive=False: other)
+    real = srv.app.acc
+    srv.app.acc = type(acc)(acc.gmail, acc.store, acc.me, demo=False)
+    try:
+        assert len(c.ok("/api/accounts")["accounts"]) == 2
+        restore = _slow_gmail(srv, 1.0)
+        j = c.ok("/api/sync", {})
+        assert c.call("/api/accounts/switch", {"email": "other@example.com"})[0] == 409  # not while jobs run
+        restore()
+        _wait(c, j["id"])
+        r = c.ok("/api/accounts/switch", {"email": "other@example.com"})
+        assert r["current"] == "other@example.com" and ("current", "other@example.com") in calls
+        assert c.job("/api/accounts/add", {}) == {"email": "new@example.com"}
+        c.ok("/api/accounts/remove", {"email": "old@example.com", "delete_data": True})
+        assert ("remove", "old@example.com", True) in calls
+    finally:
+        srv.app.acc = real
 
 
 # ---------- the page in a real browser ----------
@@ -384,12 +651,66 @@ def test_page_in_a_browser(app):
         assert b.js("document.querySelector('#senders-table').closest('.table-wrap').classList.contains('hidden')")
         b.js("document.querySelector('#group-by button[data-g=sender]').click()")
         b.wait("!document.querySelector('#senders-table').closest('.table-wrap').classList.contains('hidden')")
-        for tab in ("organize", "rules", "largest", "history", "wins", "senders"):
+        # the Filter page: build a filter, tick two results, preview an action on exactly those
+        b.js("document.querySelector('.tabs button[data-tab=filter]').click()")
+        b.js("const i = document.querySelector('#fl-domain'); i.value = 'megastore.com'; i.dispatchEvent(new Event('input')); 'ok'")
+        b.wait("document.querySelector('#fl-chips .chip') !== null && document.querySelectorAll('#filter-table tbody tr').length > 1", 10)
+        assert "megastore.com" in b.js("document.querySelector('#fl-chips').textContent")
+        b.js("document.querySelectorAll('#filter-table tbody input[type=checkbox]')[0].click()")
+        b.js("document.querySelectorAll('#filter-table tbody input[type=checkbox]')[1].click()")
+        assert "2 emails" in b.js("document.querySelector('#bulk-count').textContent")
+        assert b.js("document.querySelector('#bulk').classList.contains('show')")
+        b.js("document.querySelector('[data-bulk=trash]').click()")
+        b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg .plan-count') !== null", 10)
+        assert b.js("document.querySelector('#dlg .plan-count').textContent").startswith("2")
+        b.js("document.querySelector('#dlg-cancel').click()")
+        b.wait("!document.querySelector('#dlg').open", 5)
+        # AI settings open as a dialog; the key field is never pre-filled
+        b.js("document.querySelector('#ai-settings-btn').click()")
+        b.wait("document.querySelector('#ai-dlg').open && document.querySelector('#ai-l-preset').options.length > 0", 10)
+        assert b.js("(document.querySelector('#ai-c-key') || {value: ''}).value") == ""
+        b.js("document.querySelector('#ai-cancel').click()")
+        b.wait("!document.querySelector('#ai-dlg').open", 5)
+        for tab in ("filter", "organize", "rules", "largest", "history", "wins", "senders"):
             b.js(f"document.querySelector('.tabs button[data-tab={tab}]').click()")
             assert b.js(f"!document.querySelector('#tab-{tab}').classList.contains('hidden')")
         b.js("document.querySelector('.tabs button[data-tab=organize]').click()")
         b.js("document.querySelector('#st-load').click()")
         b.wait("document.querySelectorAll('#structure .st-folder').length > 2")
+        # every suggested folder has its own Auto-file switch; the main switch sets them all, and the count follows
+        assert b.js("document.querySelectorAll('#structure .st-auto:checked').length") == b.js(
+            "document.querySelectorAll('#structure .st-folder').length"
+        )
+        assert "Gmail filter" in b.js("document.querySelector('#st-count').textContent")
+        b.js("document.querySelector('#st-filters').click()")
+        assert b.js("document.querySelectorAll('#structure .st-auto:checked').length") == 0
+        assert "no rules" in b.js("document.querySelector('#st-count').textContent")
+        b.js("document.querySelector('#st-filters').click()")
+        # two jobs at once: a thin bar for each at the top, and a tray entry for each
+        c, _, srv = app
+        restore = _slow_gmail(srv, 2.5)
+        try:
+            b.js("document.querySelector('#sync-btn').click()")
+            b.js(
+                "api('plan', {kind: 'label', label: 'Browser bar', target: {senders: ['deals@megastore.com']}})"
+                ".then(p => runJob(api('apply', {plan_id: p.plan_id}))); 'started'"  # return at once, not the promise
+            )
+            b.wait("document.querySelectorAll('#topbars .tb').length >= 2", 20)
+            b.wait("document.querySelectorAll('#jobtray .jt.running, #jobtray .jt.queued').length >= 2", 20)
+            if os.environ.get("SHOTS"):
+                os.makedirs(os.environ["SHOTS"], exist_ok=True)
+                for theme in ("light", "dark"):
+                    b.js(f"document.documentElement.dataset.theme = '{theme}'")
+                    time.sleep(0.4)
+                    with open(os.path.join(os.environ["SHOTS"], f"jobs-{theme}.png"), "wb") as f:
+                        f.write(base64.b64decode(b.send("Page.captureScreenshot", format="png")["data"]))
+        finally:
+            restore()
+        b.wait("document.querySelectorAll('#topbars .tb:not(.finishing)').length === 0", 60)
+        b.wait("document.querySelector('#jobtray .jt.done') !== null", 10)
+        for a in c.ok("/api/history")["actions"]:
+            if "Browser bar" in a["detail"] and a["undoable"]:
+                _wait(c, c.ok("/api/undo", {"action_id": a["id"]})["id"])
         b.js("document.querySelector('#theme-btn').click()")
         if os.environ.get("SHOTS"):
             os.makedirs(os.environ["SHOTS"], exist_ok=True)

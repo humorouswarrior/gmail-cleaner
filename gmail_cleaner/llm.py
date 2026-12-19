@@ -5,9 +5,12 @@ offers an unsubscribe link, and up to 6 recent subject lines with their short pr
 about 200 characters). Never full emails or attachments.
 
 local (default): an OpenAI-compatible server on this machine (llama.cpp's llama-server, Ollama, vLLM,
-                 LM Studio) at LLM_BASE_URL. Nothing leaves the machine.
-cloud:           an OpenAI-compatible API (default Groq) with the key in LLM_CLOUD_KEY_FILE. The subjects and
-                 previews above are sent to that provider; it's off unless chosen.
+                 LM Studio). Nothing leaves the machine.
+cloud:           an OpenAI-compatible API (default Groq) with an API key. The subjects and previews above are
+                 sent to that provider; it's off unless chosen.
+
+Settings come from environment variables first, then CONFIG_DIR/ai.json and CONFIG_DIR/cloud_key (both mode 600,
+written by the app's AI settings), then the defaults.
 """
 
 from __future__ import annotations
@@ -66,26 +69,226 @@ class LLMError(Exception):
     pass
 
 
+# ---------- settings: env vars > ai.json / cloud_key (in the config folder, mode 600) > defaults ----------
+
+LOCAL_PRESETS = {
+    "llama.cpp": {"base_url": "http://127.0.0.1:8080/v1"},
+    "ollama": {"base_url": "http://127.0.0.1:11434/v1"},
+    "lmstudio": {"base_url": "http://127.0.0.1:1234/v1"},
+}
+CLOUD_PRESETS = {
+    "groq": {"base_url": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-20b"},
+    "openrouter": {"base_url": "https://openrouter.ai/api/v1", "model": "openai/gpt-oss-20b"},
+    "openai": {"base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
+    "custom": {"base_url": "", "model": ""},
+}
+DEFAULTS = {
+    "default_backend": "local",
+    "local": {"preset": "llama.cpp", "base_url": LOCAL_PRESETS["llama.cpp"]["base_url"], "model": ""},
+    "cloud": {"provider": "groq", "base_url": CLOUD_PRESETS["groq"]["base_url"], "model": CLOUD_PRESETS["groq"]["model"]},
+}
+MAX_MODEL = 200
+MAX_KEY = 500
+
+
+def _dir() -> str:
+    from . import auth
+
+    return auth.CONFIG_DIR
+
+
+def _paths() -> tuple[str, str]:
+    d = _dir()
+    return os.path.join(d, "ai.json"), os.path.join(d, "cloud_key")
+
+
+def _write_private(path: str, text: str) -> None:
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _saved() -> dict:
+    """ai.json merged over the defaults (env vars not applied)."""
+    out = json.loads(json.dumps(DEFAULTS))
+    path, _ = _paths()
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return out
+    if data.get("default_backend") in ("local", "cloud"):
+        out["default_backend"] = data["default_backend"]
+    for part in ("local", "cloud"):
+        if isinstance(data.get(part), dict):
+            out[part].update({k: v for k, v in data[part].items() if k in out[part] and isinstance(v, str)})
+    return out
+
+
+def _file_key() -> str:
+    _, kpath = _paths()
+    try:
+        with open(kpath) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _cloud_key() -> str:
+    """The API key: LLM_CLOUD_KEY_FILE, LLM_CLOUD_KEY, then the saved cloud_key file."""
+    key_file = os.environ.get("LLM_CLOUD_KEY_FILE")
+    if key_file:
+        try:
+            with open(os.path.expanduser(key_file)) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+    return os.environ.get("LLM_CLOUD_KEY", "").strip() or _file_key()
+
+
+def _effective() -> dict:
+    s = _saved()
+    if os.environ.get("LLM_BACKEND") in ("local", "cloud"):
+        s["default_backend"] = os.environ["LLM_BACKEND"]
+    if os.environ.get("LLM_BASE_URL"):
+        s["local"]["base_url"] = os.environ["LLM_BASE_URL"]
+    if os.environ.get("LLM_MODEL"):
+        s["local"]["model"] = os.environ["LLM_MODEL"]
+    if os.environ.get("LLM_CLOUD_URL"):
+        s["cloud"]["base_url"] = os.environ["LLM_CLOUD_URL"]
+    if os.environ.get("LLM_CLOUD_MODEL"):
+        s["cloud"]["model"] = os.environ["LLM_CLOUD_MODEL"]
+    return s
+
+
+def settings() -> dict:
+    """The current AI settings for the UI. Never contains the API key: only whether one is set and its last 4 chars."""
+    s = _effective()
+    key = _cloud_key()
+    return {
+        "default_backend": s["default_backend"],
+        "local": dict(s["local"]),
+        "cloud": {**s["cloud"], "key_set": bool(key), "key_hint": ("••••" + key[-4:]) if key else ""},
+        "presets": {"local": json.loads(json.dumps(LOCAL_PRESETS)), "cloud": json.loads(json.dumps(CLOUD_PRESETS))},
+    }
+
+
+def _is_local_host(url: str) -> bool:
+    from urllib.parse import urlsplit
+
+    return (urlsplit(url).hostname or "") in ("localhost", "127.0.0.1", "::1")
+
+
+def _check_url(url, cloud: bool) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise LLMError("give a URL")
+    url = url.strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        raise LLMError("the URL must start with http:// or https://")
+    if cloud and not url.startswith("https://") and not _is_local_host(url):
+        raise LLMError("a cloud URL must use https:// (your API key would travel unencrypted)")
+    return url
+
+
+def _check_model(model, allow_empty: bool) -> str:
+    if not isinstance(model, str):
+        raise LLMError("the model must be text")
+    model = model.strip()
+    if not model and not allow_empty:
+        raise LLMError("give a model name")
+    if len(model) > MAX_MODEL:
+        raise LLMError("the model name is too long")
+    return model
+
+
+def save_settings(d: dict) -> dict:
+    """Merge a partial update into ai.json (validated) and return settings()."""
+    if not isinstance(d, dict):
+        raise LLMError("settings must be an object")
+    s = _saved()
+    if "default_backend" in d:
+        if d["default_backend"] not in ("local", "cloud"):
+            raise LLMError("the default backend is local or cloud")
+        s["default_backend"] = d["default_backend"]
+    loc = d.get("local")
+    if isinstance(loc, dict):
+        if "preset" in loc:
+            if loc["preset"] not in LOCAL_PRESETS and loc["preset"] != "custom":
+                raise LLMError(f"unknown local preset {loc['preset']!r}")
+            s["local"]["preset"] = loc["preset"]
+            if loc["preset"] in LOCAL_PRESETS and "base_url" not in loc:
+                s["local"]["base_url"] = LOCAL_PRESETS[loc["preset"]]["base_url"]
+        if "base_url" in loc:
+            s["local"]["base_url"] = _check_url(loc["base_url"], cloud=False)
+        if "model" in loc:
+            s["local"]["model"] = _check_model(loc["model"], allow_empty=True)  # empty = the server's loaded model
+    cl = d.get("cloud")
+    if isinstance(cl, dict):
+        if "provider" in cl:
+            if cl["provider"] not in CLOUD_PRESETS:
+                raise LLMError(f"unknown cloud provider {cl['provider']!r}")
+            s["cloud"]["provider"] = cl["provider"]
+            preset = CLOUD_PRESETS[cl["provider"]]
+            if cl["provider"] != "custom":
+                if "base_url" not in cl:
+                    s["cloud"]["base_url"] = preset["base_url"]
+                if "model" not in cl:
+                    s["cloud"]["model"] = preset["model"]
+        if "base_url" in cl:
+            s["cloud"]["base_url"] = _check_url(cl["base_url"], cloud=True)
+        if "model" in cl:
+            s["cloud"]["model"] = _check_model(cl["model"], allow_empty=False)
+    path, _ = _paths()
+    _write_private(path, json.dumps(s, indent=1))
+    return settings()
+
+
+def set_cloud_key(key: str) -> dict:
+    if not isinstance(key, str):
+        raise LLMError("the key must be text")
+    key = key.strip()
+    if not key:
+        raise LLMError("the key is empty")
+    if any(c.isspace() for c in key):
+        raise LLMError("the key can't contain spaces or line breaks")
+    if len(key) > MAX_KEY:
+        raise LLMError("the key is too long")
+    _, kpath = _paths()
+    _write_private(kpath, key)
+    return settings()
+
+
+def clear_cloud_key() -> dict:
+    _, kpath = _paths()
+    try:
+        os.remove(kpath)
+    except FileNotFoundError:
+        pass
+    return settings()
+
+
+def default_backend() -> str:
+    return _effective()["default_backend"]
+
+
 def config(backend: str) -> dict:
+    s = _effective()
     if backend == "cloud":
-        key_file = os.environ.get("LLM_CLOUD_KEY_FILE")
-        key = open(os.path.expanduser(key_file)).read().strip() if key_file else os.environ.get("LLM_CLOUD_KEY", "")
+        key = _cloud_key()
         if not key:
-            raise LLMError("the cloud model needs a key: set LLM_CLOUD_KEY_FILE (a file holding it)")
-        return {
-            "url": os.environ.get("LLM_CLOUD_URL", "https://api.groq.com/openai/v1").rstrip("/"),
-            "key": key,
-            "model": os.environ.get("LLM_CLOUD_MODEL", "openai/gpt-oss-20b"),
-            "backend": "cloud",
-        }
+            raise LLMError("the cloud model needs an API key: add one in AI settings (or set LLM_CLOUD_KEY_FILE)")
+        if not s["cloud"]["base_url"]:
+            raise LLMError("the cloud model needs a URL: set one in AI settings")
+        return {"url": s["cloud"]["base_url"].rstrip("/"), "key": key, "model": s["cloud"]["model"], "backend": "cloud"}
     if backend != "local":
         raise LLMError(f"unknown backend {backend!r} (local or cloud)")
-    return {
-        "url": os.environ.get("LLM_BASE_URL", "http://127.0.0.1:8080/v1").rstrip("/"),
-        "key": None,
-        "model": os.environ.get("LLM_MODEL", ""),
-        "backend": "local",
-    }
+    return {"url": s["local"]["base_url"].rstrip("/"), "key": None, "model": s["local"]["model"], "backend": "local"}
 
 
 def available(backend: str) -> bool:
@@ -99,6 +302,46 @@ def available(backend: str) -> bool:
         return requests.get(cfg["url"] + "/models", timeout=3).ok
     except requests.RequestException:
         return False
+
+
+def local_models(base_url: str | None = None) -> list[str]:
+    url = (base_url or _effective()["local"]["base_url"]).rstrip("/")
+    try:
+        r = requests.get(url + "/models", timeout=5)
+        return [m["id"] for m in r.json().get("data", []) if m.get("id")]
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def test_backend(backend: str) -> dict:
+    """One tiny request to check the backend works. Errors in plain English; the key is never echoed."""
+    import time as _time
+
+    try:
+        cfg = config(backend)
+        model = _pick_local_model(cfg) if backend == "local" else cfg["model"]
+    except LLMError as e:
+        return {"ok": False, "model": "", "latency_ms": 0, "error": str(e)}
+    body = {"model": model, "max_tokens": 20, "messages": [{"role": "user", "content": "Reply with OK"}]}
+    if backend == "local":
+        body["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "low"}
+    elif "gpt-oss" in model:
+        body["reasoning_effort"] = "low"
+    headers = {"Content-Type": "application/json", "User-Agent": "gmail-cleaner/1.0"}
+    if cfg["key"]:
+        headers["Authorization"] = f"Bearer {cfg['key']}"
+    t0 = _time.monotonic()
+    try:
+        r = requests.post(cfg["url"] + "/chat/completions", json=body, headers=headers, timeout=60)
+    except requests.RequestException:
+        return {"ok": False, "model": model, "latency_ms": 0, "error": f"can't reach {cfg['url']}"}
+    ms = int((_time.monotonic() - t0) * 1000)
+    if r.status_code < 400:
+        return {"ok": True, "model": model, "latency_ms": ms, "error": None}
+    err = {401: "the API key was refused", 403: "the API key was refused", 404: "model not found", 429: "rate limit or quota used up"}.get(
+        r.status_code, f"the model server answered {r.status_code}"
+    )
+    return {"ok": False, "model": model, "latency_ms": ms, "error": err}
 
 
 def _pick_local_model(cfg: dict) -> str:

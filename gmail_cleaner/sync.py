@@ -7,6 +7,7 @@ a week), they fall back to a full sync, which only fetches messages the cache do
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 
 from .gmail import TRASH, Gmail, HistoryExpired
@@ -33,6 +34,7 @@ def full_sync(g: Gmail, store: Store, query: str = "", limit: int | None = None,
     g.get_many(new, store.upsert, lambda n: _say(progress, f"fetched {n}/{total}"))
     if start_history:
         store.set_meta("history_id", start_history)
+    store.set_meta("last_sync", int(time.time()))
     store.set_meta("query", query)
     return {"listed": len(ids), "fetched": total, "removed": len(gone)}
 
@@ -71,6 +73,7 @@ def incremental_sync(g: Gmail, store: Store, progress: Progress | None = None) -
         _say(progress, f"fetching {len(added)} new or restored messages")
         g.get_many(sorted(added), store.upsert)
     store.set_meta("history_id", newest)
+    store.set_meta("last_sync", int(time.time()))
     return {"added": len(added), "removed": len(deleted), "relabelled": len(relabel)}
 
 

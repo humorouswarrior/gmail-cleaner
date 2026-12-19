@@ -45,6 +45,11 @@ CREATE TABLE IF NOT EXISTS ai_labels (
     sender TEXT PRIMARY KEY, category TEXT, suggestion TEXT, summary TEXT, model TEXT, at REAL
 );
 CREATE TABLE IF NOT EXISTS protected (sender TEXT PRIMARY KEY, at REAL);
+-- what each action touched, copied when it ran: trashed mail leaves the cache, but its history must not
+CREATE TABLE IF NOT EXISTS action_messages (
+    action_id INTEGER, id TEXT, from_addr TEXT, from_name TEXT, subject TEXT, date INTEGER, size INTEGER, thread_id TEXT
+);
+CREATE INDEX IF NOT EXISTS action_messages_action ON action_messages(action_id);
 CREATE TABLE IF NOT EXISTS rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     match TEXT NOT NULL,           -- sender | domain | query
@@ -88,6 +93,8 @@ class Store:
         self._local = threading.local()
         with self.db() as c:
             c.executescript(SCHEMA)
+            if "meta" not in {r[1] for r in c.execute("PRAGMA table_info(actions)")}:  # databases from before history details
+                c.execute("ALTER TABLE actions ADD COLUMN meta TEXT")
         if new:
             os.chmod(path, 0o600)
 
@@ -186,7 +193,7 @@ class Store:
     def messages_of(self, sender: str, limit: int = 20) -> list[dict]:
         with self.db() as c:
             rows = c.execute(
-                "SELECT id, subject, snippet, date, size, labels FROM messages WHERE from_addr=? ORDER BY date DESC LIMIT ?",
+                "SELECT id, thread_id, subject, snippet, date, size, labels FROM messages WHERE from_addr=? ORDER BY date DESC LIMIT ?",
                 (sender, limit),
             )
             return [dict(r) | {"labels": r["labels"].split()} for r in rows]
@@ -275,13 +282,66 @@ class Store:
         return out
 
     # ---- action log ----
-    def log_action(self, kind: str, target: str, detail: str, ids: list[str], undo: dict | None) -> int:
+    SNAPSHOT_MAX = 500
+
+    def snapshot(self, ids: list[str]) -> list[dict]:
+        """The affected emails' headers, copied before an action (up to 500), for the history."""
+        ids = list(ids)[: self.SNAPSHOT_MAX]
+        out = []
+        with self.db() as c:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                out += [
+                    dict(r)
+                    for r in c.execute(
+                        f"SELECT id, from_addr, from_name, subject, date, size, thread_id FROM messages WHERE id IN ({','.join('?' * len(chunk))})",
+                        chunk,
+                    )
+                ]
+        return out
+
+    def log_action(self, kind: str, target: str, detail: str, ids: list[str], undo: dict | None, meta: dict | None = None, snapshot=None) -> int:
         with self.db() as c:
             cur = c.execute(
-                "INSERT INTO actions (at, kind, target, detail, message_ids, undo) VALUES (?,?,?,?,?,?)",
-                (time.time(), kind, target, detail, json.dumps(ids), json.dumps(undo) if undo else None),
+                "INSERT INTO actions (at, kind, target, detail, message_ids, undo, meta) VALUES (?,?,?,?,?,?,?)",
+                (time.time(), kind, target, detail, json.dumps(ids), json.dumps(undo) if undo else None, json.dumps(meta) if meta else None),
             )
-            return cur.lastrowid
+            aid = cur.lastrowid
+            snap = snapshot if snapshot is not None else (self.snapshot(ids) if ids else [])
+            c.executemany(
+                "INSERT INTO action_messages VALUES (?,?,?,?,?,?,?,?)",
+                [(aid, m["id"], m["from_addr"], m["from_name"], m["subject"], m["date"], m["size"], m["thread_id"]) for m in snap],
+            )
+            return aid
+
+    def action_detail(self, aid: int) -> dict | None:
+        """One action with everything about it: what, where, how many, skipped and why, status, and its emails."""
+        a = self.action(aid)
+        if not a:
+            return None
+        with self.db() as c:
+            msgs = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT id, from_addr, from_name, subject, date, size, thread_id FROM action_messages WHERE action_id=? ORDER BY date DESC",
+                    (aid,),
+                )
+            ]
+        count = len(a["message_ids"])
+        return {
+            "id": a["id"],
+            "at": a["at"],
+            "kind": a["kind"],
+            "target": a["target"],
+            "detail": a["detail"],
+            "count": count,
+            "meta": a.get("meta") or {},
+            "undoable": bool(a["undo"]) and not a["undone_at"],
+            "undone_at": a["undone_at"],
+            "messages": msgs,
+            "messages_shown": len(msgs),
+            "messages_total": count,
+        }
 
     def actions(self, limit: int = 50) -> list[dict]:
         with self.db() as c:
@@ -291,6 +351,7 @@ class Store:
                 d = dict(r)
                 d["count"] = len(json.loads(d.pop("message_ids") or "[]"))
                 d["undoable"] = bool(d.pop("undo")) and not d["undone_at"]
+                d["meta"] = json.loads(d["meta"]) if d.get("meta") else {}
                 out.append(d)
             return out
 
@@ -302,6 +363,7 @@ class Store:
         d = dict(r)
         d["message_ids"] = json.loads(d["message_ids"] or "[]")
         d["undo"] = json.loads(d["undo"]) if d["undo"] else None
+        d["meta"] = json.loads(d["meta"]) if d.get("meta") else {}
         return d
 
     def mark_undone(self, aid: int) -> None:

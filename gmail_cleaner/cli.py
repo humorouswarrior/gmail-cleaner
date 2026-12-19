@@ -114,20 +114,41 @@ def demo_account():
 def account(args):
     if args.demo:
         return demo_account()
-    return core.open_account(interactive=args.command == "auth")
+    return core.open_account(getattr(args, "account", None), interactive=args.command == "auth")
 
 
 # ---------- commands: account and sync ----------
 
 
 def cmd_auth(args):
-    auth.credentials(interactive=True, open_browser=not args.no_browser)
-    acct = core.open_account(interactive=False)
-    say(f"Signed in as {bold(acct.me)}. Next: gmail-cleaner sync")
+    email = auth.add_account(open_browser=not args.no_browser)
+    say(f"Signed in as {bold(email)} (now the current account). Next: gmail-cleaner sync")
+
+
+def cmd_accounts(args):
+    accts = auth.accounts()
+    if args.json:
+        return emit_json(accts)
+    if not accts:
+        return say("No accounts yet. Add one with: gmail-cleaner auth")
+    for a in accts:
+        say(("* " if a["current"] else "  ") + a["email"] + (dim("  (current)") if a["current"] else ""))
+    say(dim("Switch with: gmail-cleaner use EMAIL    Add another: gmail-cleaner auth"))
+
+
+def cmd_use(args):
+    auth.set_current(args.email)
+    say(f"Now working on {bold(args.email.lower())}.")
 
 
 def cmd_logout(args):
-    say("Signed out." if auth.sign_out() else "Not signed in.")
+    email = args.email or auth.current_email()
+    if not email:
+        return say("Not signed in.") if not auth.sign_out() else say("Signed out.")
+    if not auth.remove_account(email, delete_data=args.delete_data):
+        return say(f"No saved sign-in for {email}.")
+    nxt = auth.current_email()
+    say(f"Signed out of {email}" + (" and deleted its local cache" if args.delete_data else "") + "." + (f" Current account: {nxt}." if nxt else ""))
 
 
 def cmd_sync(args):
@@ -619,6 +640,7 @@ def parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--version", action="version", version=f"gmail-cleaner {__version__}")
     ap.add_argument("--demo", action="store_true", help="use a synthetic mailbox (no Google account needed)")
+    ap.add_argument("--account", metavar="EMAIL", help="work on this signed-in account (default: the current one)")
     sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     def cmd(name, fn, help_, **kw):
@@ -632,7 +654,12 @@ def parser() -> argparse.ArgumentParser:
 
     p = cmd("auth", cmd_auth, "sign in to Gmail (opens the browser)")
     p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening it")
-    cmd("logout", cmd_logout, "forget (and revoke) the saved sign-in")
+    p = cmd("logout", cmd_logout, "sign out of an account (the current one by default) and revoke its access")
+    p.add_argument("email", nargs="?", help="the account to sign out of")
+    p.add_argument("--delete-data", action="store_true", help="also delete that account's local cache")
+    listing(cmd("accounts", cmd_accounts, "the Gmail accounts you've signed in to"))
+    p = cmd("use", cmd_use, "switch the current account")
+    p.add_argument("email")
     p = cmd("sync", cmd_sync, "fetch message metadata into the local cache")
     p.add_argument("--full", action="store_true", help="re-list everything instead of fetching changes")
     p.add_argument("--query", help="only mail matching a Gmail search (first sync), e.g. 'older_than:1y'")

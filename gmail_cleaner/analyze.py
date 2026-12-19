@@ -33,6 +33,16 @@ SECURITY = re.compile(r"\b(security alert|new sign-?in|sign-?in attempt|verifica
 SECURITY_SENDERS = re.compile(r"^(no-?reply@accounts\.google\.com|google-noreply@google\.com|noreply-accounts@google\.com)$", re.I)
 
 
+def safe_unsubscribe(url: str | None, mailto: str | None) -> tuple[str | None, str | None]:
+    """The sender's own unsubscribe page and address, as links the page may show: https pages only (never http:,
+    javascript: or anything else, since the link comes from an email anyone can write), and mailto: addresses."""
+    u = (url or "").strip()
+    m = (mailto or "").strip()
+    good_url = u if u.lower().startswith("https://") and not any(ch in u for ch in ' "<>\n\r') else None
+    good_mail = m if m.lower().startswith("mailto:") and not any(ch in m for ch in ' "<>\n\r') else None
+    return good_url, good_mail
+
+
 def is_security(r: dict) -> bool:
     return bool(SECURITY_SENDERS.match(r["from_addr"])) or sum(bool(SECURITY.search(s)) for s in r["subjects"]) >= max(1, len(r["subjects"]) // 2)
 
@@ -111,6 +121,7 @@ def senders(
         r["you_wrote_to"] = addr in wrote_to
         r["protected"] = addr in protected
         r["has_unsubscribe"] = bool(r["subscribed"])
+        r["unsub_url"], r["unsub_mailto"] = safe_unsubscribe(r.get("unsub_url"), r.get("unsub_mailto"))
         r["category"], r["suggestion"], r["why"] = classify(r)
         if addr in ai:
             a = ai[addr]

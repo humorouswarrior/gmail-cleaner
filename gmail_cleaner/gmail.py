@@ -23,6 +23,31 @@ METADATA_HEADERS = ["From", "To", "Cc", "Subject", "Date", "List-Unsubscribe", "
 INBOX, UNREAD, TRASH, STARRED, IMPORTANT, SENT = "INBOX", "UNREAD", "TRASH", "STARRED", "IMPORTANT", "SENT"
 
 
+_progress = threading.local()
+
+
+class track:
+    """Context manager: while active in this thread, every batch of messages changed calls on_ids(count). The web
+    app uses it to show a real progress bar for any action, without the engine knowing about progress."""
+
+    def __init__(self, on_ids):
+        self.on_ids = on_ids
+
+    def __enter__(self):
+        self.prev = getattr(_progress, "on_ids", None)
+        _progress.on_ids = self.on_ids
+        return self
+
+    def __exit__(self, *exc):
+        _progress.on_ids = self.prev
+
+
+def _report(n: int) -> None:
+    cb = getattr(_progress, "on_ids", None)
+    if cb and n:
+        cb(n)
+
+
 class GmailError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(f"Gmail API error {status}: {message}")
@@ -229,6 +254,7 @@ class Gmail:
                 "/messages/batchModify",
                 json={"ids": ids[i : i + 1000], "addLabelIds": list(add), "removeLabelIds": list(remove)},
             )
+            _report(len(ids[i : i + 1000]))
 
     def trash(self, ids: list[str], untrash: bool = False) -> None:
         """Move to Trash (or back), up to 1,000 messages per request with batchModify: one call instead of one per
@@ -245,7 +271,8 @@ class Gmail:
                 raise
         verb = "untrash" if untrash else "trash"
         with ThreadPoolExecutor(self.workers) as pool:
-            list(pool.map(lambda i: self._call("POST", f"/messages/{i}/{verb}"), ids))
+            for _ in pool.map(lambda i: self._call("POST", f"/messages/{i}/{verb}"), ids):
+                _report(1)
 
     def ensure_label(self, name: str) -> str:
         for lab in self.labels():

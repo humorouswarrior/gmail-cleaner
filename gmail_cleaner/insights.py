@@ -38,9 +38,27 @@ def _sum(store: Store, where: str, args: tuple) -> tuple[int, int]:
     return r["n"], r["s"]
 
 
-def quick_wins(store: Store, me: str) -> list[dict]:
+def _inbox_without(store: Store, senders: list[str], label_id: str | None) -> dict[str, int]:
+    """Per sender: how many of their inbox emails don't carry `label_id` yet (all of them when there's no such label)."""
+    if not senders:
+        return {}
+    marks = ",".join("?" * len(senders))
+    extra, args = ("", ()) if not label_id else (" AND labels NOT LIKE ?", (f"% {label_id} %",))
+    with store.db() as c:
+        rows = c.execute(
+            f"SELECT from_addr, COUNT(*) n FROM messages WHERE from_addr IN ({marks}) AND labels LIKE '% INBOX %'{extra} GROUP BY from_addr",
+            (*senders, *args),
+        ).fetchall()
+    return {r["from_addr"]: r["n"] for r in rows}
+
+
+def quick_wins(store: Store, me: str, labels: dict[str, str] | None = None, merges: list[dict] | None = None) -> list[dict]:
     """The biggest clean-ups available, largest first. Each: id, title, detail, messages, bytes, and the
-    action to preview: {"kind", "senders"} or {"kind", "query"}."""
+    action to preview: {"kind", "senders"} or {"kind", "query"}.
+
+    `labels` ({id: name}) lets a win skip mail already filed where it would go; `merges` (organize.suggest_merges)
+    adds a "tidy folders" win. Recomputed on every call, so wins shrink or vanish as mail gets cleaned up."""
+    labels = labels or {}
     now = int(time.time())
     rows = sender_rows(store, me, min_count=1, limit=5000)
     safe = [r for r in rows if not (r["protected"] or r["you_wrote_to"])]
@@ -115,6 +133,12 @@ def quick_wins(store: Store, me: str) -> list[dict]:
 
     # 4b. financial and regulatory mail in the inbox: kept, but filed into a Finance folder
     money = [r for r in safe if r["category"] == "finance" and r["inbox"]]
+    # only inbox mail not already filed under Finance (e.g. labelled by Organize but left in the inbox)
+    finance_id = next((i for i, n in labels.items() if n.lower() == "finance"), None)
+    left = _inbox_without(store, [r["from_addr"] for r in money], finance_id)
+    for r in money:
+        r["inbox"] = left.get(r["from_addr"], 0)
+    money = [r for r in money if r["inbox"]]
     if money:
         wins.append(
             {
@@ -160,6 +184,22 @@ def quick_wins(store: Store, me: str) -> list[dict]:
                 "messages": n,
                 "bytes": size,
                 "action": None,
+            }
+        )
+
+    # 7. too many folders: merge the ones organize.suggest_merges proposes (opens the Tidy folders panel)
+    if merges:
+        moved = {f["id"] for m in merges for f in m["merge"]}
+        into = {m["into"]["id"] for m in merges}
+        wins.append(
+            {
+                "id": "tidy-folders",
+                "title": f"Tidy {_n(len(moved | into), 'folder')} into {len(into)}",
+                "detail": "Similar, tiny or overlapping folders: merging them makes your folder list shorter. Rules follow the merge.",
+                "messages": sum(f.get("count", 0) for m in merges for f in m["merge"]),
+                "bytes": 0,
+                "action": None,
+                "tidy": True,
             }
         )
 
@@ -214,6 +254,8 @@ def domains(store: Store, me: str, sort: str = "count", limit: int = 200) -> lis
         g["inbox"] += r["inbox"]
         g["newest"] = max(g["newest"], r["newest"] or 0)
         g["addresses"].append(r["from_addr"])
+        if r["has_unsubscribe"]:
+            g.setdefault("unsubscribe", []).append({"sender": r["from_addr"], "url": r["unsub_url"], "mailto": r["unsub_mailto"]})
     key = {"count": lambda g: -g["n"], "size": lambda g: -g["size"], "unread": lambda g: -g["unread"], "name": lambda g: g["domain"]}.get(
         sort, lambda g: -g["n"]
     )

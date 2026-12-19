@@ -7,26 +7,30 @@ Security, as in doc-chat's web UI:
   * the Host header must be a local name (stops DNS rebinding);
   * strict Content-Security-Policy: the page loads nothing from anywhere else and runs no inline script.
 
-Long operations (sync, applying a plan, AI classification, retention) run as background jobs that the page
-polls. Only one job that changes mail runs at a time.
+Long operations (sync, applying a plan, AI classification, retention) run as background jobs, several at once, on
+a small thread pool; the page polls GET /api/jobs to draw a progress bar per job. Jobs that would touch the same
+thing (the same senders, the same search, the folder list, or a second sync) are refused with a 409 that names the
+job already doing it; everything else runs in parallel. Gmail's quota is shared fairly through one rate gate.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import threading
 import time
 import traceback
 import uuid
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, actions, analyze, insights, llm, organize, sync
+from . import __version__, actions, analyze, auth, core, filters, insights, llm, organize, sync
 from .core import Account
-from .gmail import GmailError
+from .gmail import GmailError, track
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
@@ -44,6 +48,9 @@ SECURITY_HEADERS = (
 )
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 PLAN_TTL = 15 * 60
+WORKERS = 4  # jobs running at once (more wait their turn, shown as queued)
+FINISHED_SHOWN = 120  # seconds a finished job stays in /api/jobs
+COUNT = re.compile(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)")
 
 
 class ApiError(Exception):
@@ -52,7 +59,7 @@ class ApiError(Exception):
         self.code, self.msg = code, msg
 
 
-ENGINE_ERRORS = (actions.ActionError, organize.OrganizeError, llm.LLMError)
+ENGINE_ERRORS = (actions.ActionError, organize.OrganizeError, llm.LLMError, filters.FilterError, auth.AuthError)
 
 
 class Raw:
@@ -66,15 +73,41 @@ class Raw:
 
 
 class Job:
-    def __init__(self, kind: str, label: str):
+    def __init__(self, kind: str, label: str, keys: set[str], total: int | None = None):
         self.id = uuid.uuid4().hex[:12]
-        self.kind, self.label = kind, label
-        self.status, self.progress, self.result, self.error = "running", [], None, None
+        self.kind, self.label, self.keys = kind, label, keys
+        self.status, self.progress, self.result, self.error = "queued", [], None, None
+        self.done, self.total = 0, total
         self.started, self.finished = time.time(), None
+        self.lock = threading.Lock()
 
     def say(self, msg: str) -> None:
+        """A progress message; "fetched 450/9339"-style counts also move the bar."""
         self.progress.append(msg)
         del self.progress[:-20]
+        m = COUNT.search(msg or "")
+        if m:
+            self.step(int(m.group(1).replace(",", "")), int(m.group(2).replace(",", "")))
+
+    def step(self, done: int, total: int | None = None) -> None:
+        with self.lock:
+            if total is not None:
+                self.total = total
+            self.done = done if self.total is None else min(done, self.total)
+
+    def add(self, n: int) -> None:
+        with self.lock:
+            self.done += n
+            if self.total is not None:
+                self.done = min(self.done, self.total)
+
+    @property
+    def percent(self) -> int | None:
+        if self.status == "done":
+            return 100
+        if not self.total:
+            return None
+        return min(100, round(100 * self.done / self.total))
 
     def as_dict(self) -> dict:
         return {
@@ -82,11 +115,29 @@ class Job:
             "kind": self.kind,
             "label": self.label,
             "status": self.status,
+            "done": self.done,
+            "total": self.total,
+            "percent": self.percent,
+            "message": self.error or (self.progress[-1] if self.progress else ""),
             "progress": self.progress[-1] if self.progress else "",
             "result": self.result,
             "error": self.error,
+            "started": self.started,
+            "finished": self.finished,
             "seconds": round((self.finished or time.time()) - self.started, 1),
         }
+
+
+def sender_keys(senders) -> set[str]:
+    return {"s:" + str(s).lower() for s in senders}
+
+
+def plan_keys(p: actions.Plan) -> set[str]:
+    """What a plan touches: its senders, or its search (for a search target)."""
+    keys = set()
+    for s in p.senders:
+        keys.add("q:" + s[len("search: ") :] if s.startswith("search: ") else "s:" + s.lower())
+    return keys
 
 
 class App:
@@ -95,8 +146,8 @@ class App:
         self.token = secrets.token_hex(16)
         self.jobs: dict[str, Job] = {}
         self.plans: dict[str, tuple[float, actions.Plan]] = {}
-        self.write = threading.Lock()  # one change to the mailbox at a time
-        self.current: Job | None = None
+        self.lock = threading.Lock()  # guards self.jobs and the claimed keys
+        self.pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="gc-job")
 
     @property
     def g(self):
@@ -106,18 +157,41 @@ class App:
     def store(self):
         return self.acc.store
 
-    def start(self, kind: str, label: str, fn) -> Job:
-        """Run fn(job) in the background, holding the write lock."""
-        if not self.write.acquire(blocking=False):
-            raise ApiError(409, f"busy: {self.current.label if self.current else 'another change'} is still running")
-        job = Job(kind, label)
-        self.jobs[job.id] = job
-        self.current = job
+    @property
+    def current(self) -> Job | None:
+        """The oldest unfinished job (kept for the status endpoint)."""
+        live = [j for j in self.jobs.values() if not j.finished]
+        return min(live, key=lambda j: j.started) if live else None
+
+    def _claim(self, keys: set[str], label: str) -> None:
+        """Refuse work that overlaps a running job (same senders, search, folder list, or a second sync)."""
+        for j in self.jobs.values():
+            if not j.finished and j.keys & keys:
+                what = sorted(j.keys & keys)[0]
+                thing = {"sync": "a sync", "folders": "the folder list", "classify": "AI suggestions", "retention": "retention"}.get(
+                    what, what.split(":", 1)[-1]
+                )
+                raise ApiError(409, f'busy: "{j.label}" is already working on {thing}; it\'ll be free when that finishes')
+
+    def start(self, kind: str, label: str, fn, keys: set[str] | None = None, total: int | None = None, count_ids: bool = True) -> Job:
+        """Run fn(job) in the background, in parallel with other jobs that don't overlap it."""
+        keys = set(keys or {kind})
+        with self.lock:
+            self._claim(keys, label)
+            job = Job(kind, label, keys, total)
+            self.jobs[job.id] = job
 
         def run():
+            job.status = "running"
             try:
-                job.result = fn(job)
+                if count_ids:
+                    with track(job.add):  # every batch of messages changed moves the bar
+                        job.result = fn(job)
+                else:  # the job reports its own steps (senders, rules, batches of senders)
+                    job.result = fn(job)
                 job.status = "done"
+                if job.total is not None:
+                    job.done = job.total
             except ENGINE_ERRORS as e:
                 job.status, job.error = "error", str(e)
             except GmailError as e:
@@ -127,22 +201,46 @@ class App:
                 job.status, job.error = "error", f"{type(e).__name__}: {e}"
             finally:
                 job.finished = time.time()
-                self.current = None
-                self.write.release()
-                for jid in [j for j, x in self.jobs.items() if x.finished and time.time() - x.finished > 3600]:
-                    self.jobs.pop(jid, None)
+                with self.lock:
+                    for jid in [j for j, x in self.jobs.items() if x.finished and time.time() - x.finished > 3600]:
+                        self.jobs.pop(jid, None)
 
-        threading.Thread(target=run, daemon=True).start()
+        self.pool.submit(run)
         return job
 
-    def quick(self, fn):
-        """A small change (create a folder, protect a sender): refused while a job is changing mail."""
-        if not self.write.acquire(blocking=False):
-            raise ApiError(409, "busy: wait for the running change to finish")
-        try:
-            return fn()
-        finally:
-            self.write.release()
+    def recent(self) -> list[dict]:
+        now = time.time()
+        with self.lock:
+            jobs = [j for j in self.jobs.values() if not j.finished or now - j.finished < FINISHED_SHOWN]
+        return [j.as_dict() for j in sorted(jobs, key=lambda j: j.started)]
+
+    def quick(self, fn, keys: set[str] | None = None):
+        """A small change done in the request (create a folder, protect a sender): refused only if a running job
+        touches the same thing."""
+        if keys:
+            with self.lock:
+                self._claim(keys, "")
+        return fn()
+
+    def label_names(self) -> dict[str, str]:
+        return {lab["id"]: lab["name"] for lab in self.g.labels()}
+
+    def resolve_spec(self, spec) -> dict:
+        """A filter spec from the page: folder names become label ids (filters.py works on ids)."""
+        spec = dict(spec or {})
+        names = spec.pop("label", None)
+        if names:
+            ids = list(spec.get("label_ids") or [])
+            for name in [names] if isinstance(names, str) else names:
+                ids.append(organize.resolve_folder(self.g, str(name)))
+            spec["label_ids"] = [i for i in ids if i != "ALL"]
+        return filters.validate(spec)
+
+    def peek_plan(self, pid: str) -> actions.Plan:
+        item = self.plans.get(pid or "")
+        if not item or time.time() - item[0] > PLAN_TTL:
+            raise ApiError(410, "that preview has expired; preview the action again")
+        return item[1]
 
     # ---- plans: preview first, then apply exactly what was previewed ----
     def keep_plan(self, p: actions.Plan) -> str:
@@ -165,6 +263,10 @@ class App:
         source = organize.resolve_folder(self.g, b.get("source") or "inbox") if kind == "move" else "INBOX"
         common = {"include_important": bool(b.get("include_important")), "force": bool(b.get("force")), "label": label, "source": source}
         target = b.get("target") or {}
+        if target.get("ids"):
+            return actions.plan_ids(self.store, kind, [str(i) for i in target["ids"]], **common)
+        if target.get("filter") is not None:
+            return actions.plan_filter(self.store, self.acc.me, kind, self.resolve_spec(target["filter"]), **common)
         if target.get("query"):
             return actions.plan_query(self.g, self.store, kind, str(target["query"]), **common)
         if target.get("domain"):
@@ -266,7 +368,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(403, "missing or wrong token (reload the page)")
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             body = self._body() if method == "POST" else {}
-            fn = ROUTES.get((method, u.path[5:]))
+            path = u.path[5:]
+            fn = ROUTES.get((method, path))
+            if not fn and method == "GET" and re.fullmatch(r"history/\d+", path):  # GET /api/history/<id>
+                fn, q["id"] = api_history_detail, path.split("/")[1]
             if not fn:
                 raise ApiError(404, "not found")
             out = fn(self.app, q, body)
@@ -301,6 +406,7 @@ def api_status(app: App, q, b):
         "overview": analyze.overview(acc.store, acc.me),
         "cached": acc.store.count(),
         "synced": bool(acc.store.get_meta("history_id")),
+        "last_sync": int(acc.store.get_meta("last_sync") or 0) or None,
         "job": app.current.as_dict() if app.current else None,
         "ai": {"local": llm.available("local"), "cloud": llm.available("cloud")},
     }
@@ -308,8 +414,14 @@ def api_status(app: App, q, b):
 
 def api_sync(app: App, q, b):
     full = bool(b.get("full"))
-    job = app.start("sync", "full sync" if full else "sync", lambda j: sync.sync(app.g, app.store, full=full, progress=j.say))
+    job = app.start(
+        "sync", "Full sync" if full else "Sync", lambda j: sync.sync(app.g, app.store, full=full, progress=j.say), keys={"sync"}, count_ids=False
+    )
     return job.as_dict()
+
+
+def api_jobs(app: App, q, b):
+    return {"jobs": app.recent()}
 
 
 def api_job(app: App, q, b):
@@ -335,8 +447,65 @@ def api_senders(app: App, q, b):
     return {"senders": rows}
 
 
+def _merge_suggestions(app: App, labels: dict[str, str] | None = None) -> list[dict]:
+    """organize.suggest_merges, when the engine has it (it's optional: no suggestions otherwise)."""
+    suggest = getattr(organize, "suggest_merges", None)
+    if not suggest:
+        return []
+    try:
+        return suggest(app.store, app.acc.me, labels if labels is not None else app.label_names()) or []
+    except ENGINE_ERRORS:
+        return []
+
+
 def api_wins(app: App, q, b):
-    return {"wins": insights.quick_wins(app.store, app.acc.me)}
+    labels = app.label_names()
+    return {"wins": insights.quick_wins(app.store, app.acc.me, labels=labels, merges=_merge_suggestions(app, labels))}
+
+
+def api_merges(app: App, q, b):
+    """Suggested folder merges for the Tidy folders panel, and how many folders there are."""
+    folders = organize.folders(app.g, app.store)
+    return {"folders": len(folders), "suggestions": _merge_suggestions(app)}
+
+
+def _merge_into(app: App, into: str, sources: list[str]) -> dict:
+    many = getattr(organize, "merge_many", None)
+    if many:
+        return many(app.g, app.store, into, sources)
+    moved, deleted = 0, []
+    for src in sources:
+        r = organize.merge_folders(app.g, app.store, src, into)
+        moved += r.get("moved", r.get("changed", 0)) or 0
+        deleted.append(src)
+    return {"moved": moved, "deleted": deleted, "description": f"Merged {len(sources)} folder(s)"}
+
+
+def api_folders_merge_many(app: App, q, b):
+    """Merge folders: {groups: [{into: id, from: [id, ...]}, ...]} as one job (a bar; progress per email moved)."""
+    groups = [g for g in b.get("groups") or [] if isinstance(g, dict) and g.get("into") and g.get("from")]
+    if not groups:
+        raise ApiError(400, "choose folders to merge")
+    for g in groups:
+        g["into"], g["from"] = str(g["into"]), [str(x) for x in g["from"] if str(x) != str(g["into"])]
+        if not g["from"]:
+            raise ApiError(400, "a folder can't be merged into itself")
+    counts = {f["id"]: f.get("total", 0) for f in organize.folders(app.g, app.store)}
+    total = sum(counts.get(x, 0) for g in groups for x in g["from"]) or None
+    n = sum(len(g["from"]) for g in groups)
+
+    def run(job):
+        out = {"moved": 0, "deleted": [], "descriptions": []}
+        for g in groups:
+            r = _merge_into(app, g["into"], g["from"])
+            out["moved"] += r.get("moved", 0) or 0
+            out["deleted"] += list(r.get("deleted") or [])
+            out["descriptions"].append(r.get("description", ""))
+        out["description"] = "; ".join(d for d in out["descriptions"] if d)
+        return out
+
+    job = app.start("merge", f"Merge {n} folder{'' if n == 1 else 's'}", run, keys={"folders"}, total=total)
+    return job.as_dict()
 
 
 def api_storage(app: App, q, b):
@@ -357,45 +526,147 @@ def api_export(app: App, q, b):
     return Raw(insights.export_csv(app.store, app.acc.me).encode(), "text/csv; charset=utf-8", f"gmail-senders-{stamp}.csv")
 
 
+def _with_links(app: App, msgs: list[dict]) -> list[dict]:
+    for m in msgs:
+        labels = m["labels"] if isinstance(m.get("labels"), list) else (m.get("labels") or "").split()
+        m["labels"] = labels
+        m["unread"], m["starred"], m["important"] = "UNREAD" in labels, "STARRED" in labels, "IMPORTANT" in labels
+        m["gmail_url"] = filters.gmail_message_url(app.acc.me, m.get("thread_id"))
+    return msgs
+
+
 def api_sender(app: App, q, b):
     addr = q.get("addr", "").lower()
-    return {"address": addr, "messages": app.store.messages_of(addr, limit=_int(q, "limit", 15)), "protected": addr in app.store.protected()}
+    msgs = _with_links(app, app.store.messages_of(addr, limit=min(_int(q, "limit", 50), 200)))
+    try:
+        rec = organize.recommend_for_sender(app.store, app.acc.me, addr, labels=app.label_names())
+    except Exception:  # a suggestion is a nicety; the detail still loads without it
+        rec = None
+    return {
+        "address": addr,
+        "messages": msgs,
+        "protected": addr in app.store.protected(),
+        "gmail_url": insights.gmail_link(app.acc.me, f"from:{addr}"),
+        "recommendation": rec,
+    }
 
 
 def api_largest(app: App, q, b):
-    return {"messages": analyze.largest(app.store, app.acc.me, min(_int(q, "limit", 50), 500))}
+    """The biggest emails, optionally only those larger than min_mb and older than older_than_days."""
+    spec = {}
+    if q.get("min_mb"):
+        spec["larger_mb"] = float(q["min_mb"])
+    if _int(q, "older_than_days"):
+        spec["older_than_days"] = _int(q, "older_than_days")
+    res = filters.run(app.store, app.acc.me, spec, sort="size_desc", limit=min(_int(q, "limit", 100), 500))
+    return {"messages": res["rows"], "total": res["total"], "total_bytes": res["total_bytes"]}
 
 
 def api_plan(app: App, q, b):
     p = app.make_plan(b)
-    return {"plan_id": app.keep_plan(p), **p.as_dict()}
+    return {"plan_id": app.keep_plan(p), **p.as_dict(), "skipped_kinds": sorted(k for k, v in p.skipped_ids.items() if v)}
+
+
+SKIP_NOTES = {
+    "starred": "Starred emails are never changed: that's what the star is for.",
+    "important": "Gmail marked these important. You can include them.",
+    "people you write to": "You've written to these senders, so their mail is kept unless you force it.",
+    "protected": "You protected these senders.",
+    "your own sent mail": "Mail you sent yourself is kept.",
+}
+
+
+def api_skipped(app: App, q, b):
+    """The emails a previewed plan leaves alone for one reason (starred, important, …), up to 500."""
+    p = app.peek_plan(q.get("plan_id", ""))
+    reason = q.get("reason", "")
+    ids = p.skipped_ids.get(reason, [])
+    rows = app.store.snapshot(ids[:500])
+    with app.store.db() as c:  # labels for the badges
+        for r in rows:
+            lab = c.execute("SELECT labels FROM messages WHERE id=?", (r["id"],)).fetchone()
+            r["labels"] = lab["labels"] if lab else ""
+    _with_links(app, rows)
+    return {"reason": reason, "total": len(ids), "messages": rows, "note": SKIP_NOTES.get(reason, ""), "can_include": reason == "important"}
 
 
 def api_apply(app: App, q, b):
     p = app.take_plan(str(b.get("plan_id", "")))
-    job = app.start("apply", p.describe(), lambda j: actions.apply(app.g, app.store, p))
+    job = app.start("apply", p.describe(), lambda j: actions.apply(app.g, app.store, p), keys=plan_keys(p), total=len(p.ids))
     return job.as_dict()
 
 
 def api_undo(app: App, q, b):
     aid = int(b.get("action_id") or 0)
-    job = app.start("undo", f"undo #{aid}", lambda j: actions.undo(app.g, app.store, aid))
+    a = app.store.action(aid)
+    if not a:
+        raise ApiError(404, f"no action {aid}")
+    targets = [t for t in (a["target"] or "").split(", ") if t]
+    keys = {f"undo:{aid}"} | {("q:" + t[8:]) if t.startswith("search: ") else ("s:" + t.lower()) for t in targets}
+    label = f"Undo: {a['kind']} of {len(a['message_ids']):,} messages" if a["message_ids"] else f"Undo: {a['kind']}"
+    job = app.start("undo", label, lambda j: actions.undo(app.g, app.store, aid), keys=keys, total=len(a["message_ids"]) or None)
     return job.as_dict()
 
 
 def api_history(app: App, q, b):
-    return {"actions": app.store.actions(min(_int(q, "limit", 100), 500))}
+    rows = app.store.actions(min(_int(q, "limit", 200), 1000))
+    if q.get("kind"):
+        rows = [r for r in rows if r["kind"] == q["kind"]]
+    if _int(q, "days"):
+        rows = [r for r in rows if r["at"] >= time.time() - _int(q, "days") * 86400]
+    return {"actions": rows}
+
+
+def api_history_detail(app: App, q, b):
+    d = app.store.action_detail(_int(q, "id"))
+    if not d:
+        raise ApiError(404, "no such action")
+    for m in d["messages"]:
+        m["gmail_url"] = filters.gmail_message_url(app.acc.me, m.get("thread_id"))
+    return d
 
 
 def api_unsubscribe(app: App, q, b):
-    return app.quick(lambda: actions.unsubscribe(app.store, str(b.get("sender", ""))))
+    sender = str(b.get("sender", ""))
+    return app.quick(lambda: actions.unsubscribe(app.store, sender), keys=sender_keys([sender]))
+
+
+def api_unsubscribe_many(app: App, q, b):
+    """Unsubscribe from several senders as one job, with progress per sender."""
+    senders = [str(s) for s in b.get("senders") or [] if str(s).strip()]
+    if not senders:
+        raise ApiError(400, "choose at least one sender")
+
+    def run(job):
+        done, failed, manual = 0, 0, []
+        for n, s in enumerate(senders, 1):
+            try:
+                r = actions.unsubscribe(app.store, s)
+                if r["method"] == "one-click" and r["ok"]:
+                    done += 1
+                else:
+                    if r["method"] == "one-click":
+                        failed += 1
+                    manual.append({"s": s, "url": r.get("url"), "mailto": r.get("mailto")})
+            except ENGINE_ERRORS as e:
+                failed += 1
+                manual.append({"s": s, "error": str(e)})
+            job.step(n, len(senders))
+        return {"done": done, "failed": failed, "manual": manual}
+
+    n = len(senders)
+    job = app.start("unsubscribe", f"Unsubscribe from {n} list{'' if n == 1 else 's'}", run, keys=sender_keys(senders), total=n, count_ids=False)
+    return job.as_dict()
 
 
 def api_filter(app: App, q, b):
     sender = str(b.get("sender", "")).strip()
     if not sender:
         raise ApiError(400, "give a sender")
-    return app.quick(lambda: actions.make_filter(app.g, app.store, sender, label=(b.get("label") or None), mark_read=bool(b.get("mark_read"))))
+    return app.quick(
+        lambda: actions.make_filter(app.g, app.store, sender, label=(b.get("label") or None), mark_read=bool(b.get("mark_read"))),
+        keys=sender_keys([sender]),
+    )
 
 
 def api_protect(app: App, q, b):
@@ -411,25 +682,25 @@ def api_folders(app: App, q, b):
 
 
 def api_folder_create(app: App, q, b):
-    return app.quick(lambda: {"id": organize.create_folder(app.g, str(b.get("name", "")))})
+    return app.quick(lambda: {"id": organize.create_folder(app.g, str(b.get("name", "")))}, keys={"folders"})
 
 
 def api_folder_rename(app: App, q, b):
-    return app.quick(lambda: organize.rename_folder(app.g, app.store, str(b.get("id", "")), str(b.get("name", ""))))
+    return app.quick(lambda: organize.rename_folder(app.g, app.store, str(b.get("id", "")), str(b.get("name", ""))), keys={"folders"})
 
 
 def api_folder_merge(app: App, q, b):
     src, dst = str(b.get("src", "")), str(b.get("dst", ""))
-    job = app.start("merge", "merge folders", lambda j: organize.merge_folders(app.g, app.store, src, dst))
+    job = app.start("merge", "Merge folders", lambda j: organize.merge_folders(app.g, app.store, src, dst), keys={"folders"})
     return job.as_dict()
 
 
 def api_folder_delete(app: App, q, b):
-    return app.quick(lambda: organize.delete_folder(app.g, app.store, str(b.get("id", "")), force=bool(b.get("force"))))
+    return app.quick(lambda: organize.delete_folder(app.g, app.store, str(b.get("id", "")), force=bool(b.get("force"))), keys={"folders"})
 
 
 def api_structure(app: App, q, b):
-    return {"folders": organize.suggest_structure(app.store, app.acc.me, min_count=_int(q, "min_count", 3))}
+    return {"folders": organize.suggest_structure(app.store, app.acc.me, min_count=_int(q, "min_count", 3), labels=app.label_names())}
 
 
 def api_structure_apply(app: App, q, b):
@@ -440,10 +711,33 @@ def api_structure_apply(app: App, q, b):
     if not mapping:
         raise ApiError(400, "nothing to apply: every folder is empty")
     skip, filters = bool(b.get("skip_inbox", True)), bool(b.get("create_filters", True))
+    # per-folder "Auto-file": those folders get a rule + Gmail filter per sender, so new mail is filed as it arrives;
+    # the rest only have their existing mail moved. Without the list, create_filters applies to every folder.
+    auto = b.get("auto_folders")
+    auto = {organize.valid_folder(str(f)) for f in auto} if isinstance(auto, list) else (set(mapping) if filters else set())
+    parts = [(True, {k: v for k, v in mapping.items() if k in auto}), (False, {k: v for k, v in mapping.items() if k not in auto})]
+    everyone = [s for v in mapping.values() for s in v]
+
+    def run(job):
+        done, total = {"folders": 0, "senders": 0, "messages": 0, "rules": 0}, len(everyone)
+        for make_filters, part in parts:
+            if not part:
+                continue
+            base = done["senders"]
+            r = organize.apply_structure(
+                app.g, app.store, part, skip_inbox=skip, create_filters=make_filters, progress=lambda d, _t, base=base: job.step(base + d, total)
+            )
+            for k in done:
+                done[k] += r.get(k, 0)
+        return done
+
     job = app.start(
         "structure",
-        f"organise into {len(mapping)} folders",
-        lambda j: organize.apply_structure(app.g, app.store, mapping, skip_inbox=skip, create_filters=filters),
+        f"Organise {len(everyone)} senders into {len(mapping)} folders",
+        run,
+        keys=sender_keys(everyone),
+        total=len(everyone),
+        count_ids=False,
     )
     return job.as_dict()
 
@@ -463,18 +757,31 @@ def api_rule_add(app: App, q, b):
         "include_important": bool(b.get("include_important")),
     }
     match, pattern, folder = str(b.get("match", "sender")), str(b.get("pattern", "")), (b.get("folder") or None)
-    job = app.start("rule", f"rule for {pattern}", lambda j: organize.add_rule(app.g, app.store, match, pattern, folder, **kwargs))
+    if match == "domain":
+        keys = sender_keys(actions.senders_in_domain(app.store, pattern)) | {"d:" + pattern.lower().lstrip("@")}
+    elif match == "query":
+        keys = {"q:" + pattern}
+    else:
+        keys = sender_keys([pattern])
+    job = app.start(
+        "rule",
+        f"Rule: {pattern} → {folder or 'no folder'}",
+        lambda j: organize.add_rule(app.g, app.store, match, pattern, folder, **kwargs),
+        keys=keys,
+    )
     return job.as_dict()
 
 
 def api_rule_delete(app: App, q, b):
-    return app.quick(lambda: organize.delete_rule(app.g, app.store, int(b.get("id") or 0)))
+    return app.quick(lambda: organize.delete_rule(app.g, app.store, int(b.get("id") or 0)), keys={"rules"})
 
 
 def api_retention(app: App, q, b):
     if b.get("dry_run", True):
         return {"results": organize.run_retention(app.g, app.store, dry_run=True)}
-    job = app.start("retention", "retention", lambda j: organize.run_retention(app.g, app.store))
+    job = app.start(
+        "retention", "Retention clean-up", lambda j: organize.run_retention(app.g, app.store, progress=j.step), keys={"retention"}, count_ids=False
+    )
     return job.as_dict()
 
 
@@ -489,14 +796,218 @@ def api_classify(app: App, q, b):
         rows = [r for r in analyze.senders(app.store, app.acc.me, limit=2000) if r["from_addr"] in wanted]
     if not rows:
         raise ApiError(400, "no senders to classify (sync first?)")
-    job = app.start("classify", f"AI ({backend}) on {len(rows)} senders", lambda j: llm.classify(app.store, rows, backend, progress=j.say))
+    n = len(rows)
+    job = app.start(
+        "classify",
+        f"AI suggestions ({backend}) for {n} sender{'' if n == 1 else 's'}",
+        lambda j: llm.classify(app.store, rows, backend, progress=j.say),
+        keys={"classify"},
+        total=n,
+        count_ids=False,
+    )
     return job.as_dict()
+
+
+# ---------- filter page ----------
+
+
+def api_filter_run(app: App, q, b):
+    spec = app.resolve_spec(b.get("spec"))
+    res = filters.run(
+        app.store,
+        app.acc.me,
+        spec,
+        sort=str(b.get("sort") or "date_desc"),
+        limit=min(int(b.get("limit") or 100), 500),
+        offset=max(int(b.get("offset") or 0), 0),
+    )
+    query, missing = filters.to_gmail_query(spec, app.label_names())
+    return {**res, "gmail_query": query, "unexpressible": missing}
+
+
+def api_filter_export(app: App, q, b):
+    import csv
+    import io
+
+    spec = app.resolve_spec(b.get("spec"))
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["from", "name", "subject", "date", "size_bytes", "unread", "starred", "important", "category", "labels", "gmail_url"])
+    offset = 0
+    while True:
+        res = filters.run(app.store, app.acc.me, spec, limit=500, offset=offset)
+        for r in res["rows"]:
+            w.writerow(
+                [
+                    r["from_addr"],
+                    r["from_name"] or "",
+                    r["subject"],
+                    time.strftime("%Y-%m-%d", time.gmtime(r["date"] or 0)),
+                    r["size"],
+                    r["unread"],
+                    r["starred"],
+                    r["important"],
+                    r["category"],
+                    " ".join(r["labels"]),
+                    r["gmail_url"],
+                ]
+            )
+        offset += 500
+        if offset >= res["total"]:
+            break
+    return Raw(out.getvalue().encode(), "text/csv; charset=utf-8", "filtered-emails.csv")
+
+
+def api_filter_rule(app: App, q, b):
+    """Make the filter a rule: a Gmail filter for new mail (and the existing mail filed now)."""
+    spec = app.resolve_spec(b.get("spec"))
+    query, missing = filters.to_gmail_query(spec, app.label_names())
+    if missing or not query:
+        raise ApiError(
+            400, "this filter can't be a Gmail rule: " + (", ".join(missing) or "it has no criteria") + " can't be expressed in Gmail search"
+        )
+    folder = b.get("folder") or None
+    kwargs = {"skip_inbox": bool(b.get("skip_inbox", True)), "mark_read": bool(b.get("mark_read")), "apply_now": True}
+    job = app.start(
+        "rule",
+        f"Rule: {query} → {folder or 'no folder'}",
+        lambda j: organize.add_rule(app.g, app.store, "query", query, folder, **kwargs),
+        keys={"q:" + query},
+    )
+    return job.as_dict()
+
+
+def api_views(app: App, q, b):
+    return {"views": filters.views(app.store)}
+
+
+def api_view_save(app: App, q, b):
+    name = str(b.get("name", "")).strip()
+    if not name:
+        raise ApiError(400, "give the view a name")
+    return filters.save_view(app.store, name, filters.validate(b.get("spec")))
+
+
+def api_view_delete(app: App, q, b):
+    return {"deleted": filters.delete_view(app.store, str(b.get("name", "")))}
+
+
+# ---------- AI settings ----------
+
+
+def api_ai_settings(app: App, q, b):
+    return llm.settings()
+
+
+def api_ai_settings_save(app: App, q, b):
+    return llm.save_settings(b)
+
+
+def api_ai_key(app: App, q, b):
+    if b.get("remove"):
+        llm.clear_cloud_key()
+    else:
+        key = str(b.get("key", "")).strip()
+        if not key:
+            raise ApiError(400, "paste the API key")
+        llm.set_cloud_key(key)
+    return llm.settings()  # never the key itself
+
+
+def api_ai_test(app: App, q, b):
+    return llm.test_backend(str(b.get("backend", "local")))
+
+
+def api_ai_models(app: App, q, b):
+    try:
+        return {"models": llm.local_models(q.get("base_url") or None)}
+    except Exception as e:  # the server isn't running: an empty list, and why
+        return {"models": [], "error": str(e)}
+
+
+# ---------- accounts ----------
+
+
+def api_accounts(app: App, q, b):
+    if app.acc.demo:
+        return {"demo": True, "accounts": [], "current": app.acc.me}
+    return {"demo": False, "accounts": auth.accounts(), "current": app.acc.me}
+
+
+def _busy(app: App) -> bool:
+    return any(not j.finished for j in app.jobs.values())
+
+
+def api_account_switch(app: App, q, b):
+    email = str(b.get("email", "")).strip().lower()
+    if not email:
+        raise ApiError(400, "choose an account")
+    if app.acc.demo:
+        raise ApiError(400, "the demo has no other accounts")
+    if _busy(app):
+        raise ApiError(409, "busy: wait for the running jobs to finish before switching accounts")
+    acc = core.open_account(email, interactive=False)
+    auth.set_current(email)
+    with app.lock:
+        app.acc = acc
+        app.plans.clear()
+    return {"current": acc.me, "synced": bool(acc.store.get_meta("history_id"))}
+
+
+def api_account_add(app: App, q, b):
+    if app.acc.demo:
+        raise ApiError(400, "the demo has no other accounts")
+    job = app.start(
+        "account",
+        "Add an account: finish signing in in the browser tab that opened",
+        lambda j: {"email": auth.add_account(open_browser=True)},
+        keys={"account"},
+        count_ids=False,
+    )
+    return job.as_dict()
+
+
+def api_account_remove(app: App, q, b):
+    email = str(b.get("email", "")).strip().lower()
+    if not email:
+        raise ApiError(400, "choose an account")
+    if app.acc.demo:
+        raise ApiError(400, "the demo has no other accounts")
+    if email == app.acc.me and _busy(app):
+        raise ApiError(409, "busy: wait for the running jobs to finish first")
+    auth.remove_account(email, delete_data=bool(b.get("delete_data")))
+    if email == app.acc.me:
+        others = [a["email"] for a in auth.accounts() if a["email"] != email]
+        if others:
+            acc = core.open_account(others[0], interactive=False)
+            auth.set_current(others[0])
+            with app.lock:
+                app.acc, app.plans = acc, {}
+        return {"removed": email, "current": others[0] if others else None, "signed_out": not others}
+    return {"removed": email, "current": app.acc.me, "signed_out": False}
 
 
 ROUTES = {
     ("GET", "status"): api_status,
     ("POST", "sync"): api_sync,
     ("GET", "job"): api_job,
+    ("GET", "jobs"): api_jobs,
+    ("GET", "skipped"): api_skipped,
+    ("POST", "filter/run"): api_filter_run,
+    ("POST", "filter/export"): api_filter_export,
+    ("POST", "filter/rule"): api_filter_rule,
+    ("GET", "views"): api_views,
+    ("POST", "views/save"): api_view_save,
+    ("POST", "views/delete"): api_view_delete,
+    ("GET", "ai/settings"): api_ai_settings,
+    ("POST", "ai/settings"): api_ai_settings_save,
+    ("POST", "ai/key"): api_ai_key,
+    ("POST", "ai/test"): api_ai_test,
+    ("GET", "ai/models"): api_ai_models,
+    ("GET", "accounts"): api_accounts,
+    ("POST", "accounts/switch"): api_account_switch,
+    ("POST", "accounts/add"): api_account_add,
+    ("POST", "accounts/remove"): api_account_remove,
     ("GET", "senders"): api_senders,
     ("GET", "sender"): api_sender,
     ("GET", "largest"): api_largest,
@@ -509,12 +1020,15 @@ ROUTES = {
     ("POST", "undo"): api_undo,
     ("GET", "history"): api_history,
     ("POST", "unsubscribe"): api_unsubscribe,
+    ("POST", "unsubscribe_many"): api_unsubscribe_many,
     ("POST", "filter"): api_filter,
     ("POST", "protect"): api_protect,
     ("GET", "folders"): api_folders,
     ("POST", "folders/create"): api_folder_create,
     ("POST", "folders/rename"): api_folder_rename,
     ("POST", "folders/merge"): api_folder_merge,
+    ("POST", "folders/merge_many"): api_folders_merge_many,
+    ("GET", "merges"): api_merges,
     ("POST", "folders/delete"): api_folder_delete,
     ("GET", "structure"): api_structure,
     ("POST", "structure/apply"): api_structure_apply,

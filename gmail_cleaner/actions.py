@@ -45,6 +45,12 @@ class Plan:
     refused: dict = field(default_factory=dict)  # sender -> reason
     label: str | None = None
     source: str = "INBOX"  # for a move: INBOX, a folder's label id, or ALL (all mail)
+    skipped_ids: dict = field(default_factory=dict)  # reason -> ids left alone (for the "left alone" panel)
+    target: str = ""  # how the plan was made, in words, for search / filter / selection plans
+
+    def skip(self, reason: str, mid: str) -> None:
+        self.skipped[reason] = self.skipped.get(reason, 0) + 1
+        self.skipped_ids.setdefault(reason, []).append(mid)
 
     def describe(self) -> str:
         what = KINDS[self.kind] + (f' "{self.label}"' if self.label else "")
@@ -53,7 +59,11 @@ class Plan:
                 self.source, f"folder {self.source}"
             )
         n, k = len(self.ids), len(self.senders) - len(self.refused)
-        s = f"{n:,} message{'' if n == 1 else 's'} from {k} sender{'' if k == 1 else 's'}: {what}"
+        msgs = f"{n:,} message{'' if n == 1 else 's'}"
+        if self.target:  # a search, a filter or a selection: the sender count would be misleading
+            s = f"{msgs} {self.target}: {what}"
+        else:
+            s = f"{msgs} from {k} sender{'' if k == 1 else 's'}: {what}"
         notes = [f"{n} {why} skipped" for why, n in self.skipped.items() if n]
         notes += [f"{a}: {why}" for a, why in self.refused.items()]
         return s + ("; " + "; ".join(notes) if notes else "")
@@ -67,6 +77,7 @@ class Plan:
             "refused": self.refused,
             "label": self.label,
             "source": self.source,
+            "target": self.target,
             "description": self.describe(),
         }
 
@@ -100,11 +111,12 @@ def plan(
     wrote_to, protected = store.sent_to(), store.protected()
     p = Plan(kind, [s.lower() for s in senders], [], {"starred": 0, "important": 0}, {}, label, source)
     for sender in p.senders:
-        if not force and sender in protected:
-            p.refused[sender] = "protected sender (use force to override)"
-            continue
-        if not force and sender in wrote_to:
-            p.refused[sender] = "you have written to this address (use force to override)"
+        if not force and (sender in protected or sender in wrote_to):
+            p.refused[sender] = (
+                "protected sender (use force to override)" if sender in protected else "you have written to this address (use force to override)"
+            )
+            reason = "protected" if sender in protected else "people you write to"
+            p.skipped_ids.setdefault(reason, []).extend(store.message_ids(sender))
             continue
         where, args = "", ()
         if older_than_days:
@@ -127,11 +139,84 @@ def _keep_safe(p: Plan, rows, kind: str, include_important: bool) -> None:
     for r in rows:
         labels = r["labels"]
         if kind != "label" and f" {STARRED} " in labels:
-            p.skipped["starred"] += 1
+            p.skip("starred", r["id"])
         elif kind != "label" and f" {IMPORTANT} " in labels and not include_important:
-            p.skipped["important"] += 1
+            p.skip("important", r["id"])
         else:
             p.ids.append(r["id"])
+
+
+def _screen(p: Plan, rows, kind: str, source: str, force: bool, include_important: bool, store: Store) -> None:
+    """The guardrails for message-level targets (a search, a filter, a selection): skip what the action wouldn't
+    change anyway, then your own sent mail, protected senders and people you write to (unless forced), then
+    starred and important mail."""
+    wrote_to, protected = store.sent_to(), store.protected()
+    safe = []
+    for r in rows:
+        if kind == "read" and " UNREAD " not in r["labels"]:
+            continue
+        if kind == "archive" and " INBOX " not in r["labels"]:
+            continue
+        if kind == "move" and source != ALL_MAIL and f" {source} " not in r["labels"]:
+            continue
+        if not force and " SENT " in r["labels"]:
+            p.skip("your own sent mail", r["id"])
+        elif not force and r["from_addr"] in protected:
+            p.skip("protected", r["id"])
+        elif not force and r["from_addr"] in wrote_to:
+            p.skip("people you write to", r["id"])
+        else:
+            safe.append(r)
+    _keep_safe(p, safe, kind, include_important)
+
+
+def _rows_for(store: Store, ids: list[str]) -> list:
+    rows = []
+    with store.db() as c:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            rows += c.execute(f"SELECT id, labels, from_addr FROM messages WHERE id IN ({','.join('?' * len(chunk))})", chunk).fetchall()
+    return rows
+
+
+def _check(kind: str, label: str | None) -> None:
+    if kind not in KINDS:
+        raise ActionError(f"unknown action {kind!r} (choose from {', '.join(KINDS)})")
+    if kind in ("label", "move") and not (label or "").strip():
+        raise ActionError("give a folder (label) name")
+
+
+def plan_ids(
+    store: Store,
+    kind: str,
+    ids: list[str],
+    *,
+    include_important: bool = False,
+    force: bool = False,
+    label: str | None = None,
+    source: str = INBOX,
+    target: str | None = None,
+) -> Plan:
+    """A plan for chosen messages (a selection, or what a filter matched), through the same guardrails."""
+    _check(kind, label)
+    ids = list(dict.fromkeys(str(i) for i in ids))
+    if not ids:
+        raise ActionError("choose at least one email")
+    n = len(ids)
+    p = Plan(kind, [], [], {}, {}, label, source, target=target or f"selected ({n:,} chosen)")
+    p.senders = sorted({r["from_addr"] for r in _rows_for(store, ids)})
+    _screen(p, _rows_for(store, ids), kind, source, force, include_important, store)
+    return p
+
+
+def plan_filter(store: Store, me: str, kind: str, spec: dict, **kw) -> Plan:
+    """A plan for every email a filter (filters.py) matches."""
+    from . import filters
+
+    ids = filters.ids(store, me, filters.validate(spec))
+    if not ids:
+        raise ActionError("the filter matches no emails")
+    return plan_ids(store, kind, ids, target="matching the filter", **kw)
 
 
 def senders_in_domain(store: Store, domain: str) -> list[str]:
@@ -153,17 +238,13 @@ def plan_query(
     source: str = INBOX,
 ) -> Plan:
     """A plan for every message a Gmail search finds (e.g. "older_than:2y category:promotions")."""
-    if kind not in KINDS:
-        raise ActionError(f"unknown action {kind!r} (choose from {', '.join(KINDS)})")
-    if kind in ("label", "move") and not (label or "").strip():
-        raise ActionError("give a folder (label) name")
+    _check(kind, label)
     if not query.strip():
         raise ActionError("give a Gmail search")
     ids = list(g.list_ids(query=query, limit=limit))
     missing = [i for i in ids if i not in store.known_ids()]
     if missing:
         g.get_many(missing, store.upsert)
-    wrote_to, protected = store.sent_to(), store.protected()
     p = Plan(
         kind,
         [f"search: {query}"],
@@ -172,35 +253,16 @@ def plan_query(
         {},
         label,
         source,
+        target=f"matching the search '{query}'",
     )
-    rows = []
-    with store.db() as c:
-        for i in range(0, len(ids), 500):
-            chunk = ids[i : i + 500]
-            rows += c.execute(f"SELECT id, labels, from_addr FROM messages WHERE id IN ({','.join('?' * len(chunk))})", chunk).fetchall()
-    safe = []
-    for r in rows:
-        if kind == "read" and " UNREAD " not in r["labels"]:
-            continue
-        if kind == "archive" and " INBOX " not in r["labels"]:
-            continue
-        if kind == "move" and source != ALL_MAIL and f" {source} " not in r["labels"]:
-            continue
-        if not force and " SENT " in r["labels"]:
-            p.skipped["your own sent mail"] += 1
-        elif not force and r["from_addr"] in protected:
-            p.skipped["protected"] += 1
-        elif not force and r["from_addr"] in wrote_to:
-            p.skipped["people you write to"] += 1
-        else:
-            safe.append(r)
-    _keep_safe(p, safe, kind, include_important)
+    _screen(p, _rows_for(store, ids), kind, source, force, include_important, store)
     return p
 
 
 def apply(g: Gmail, store: Store, p: Plan) -> dict:
     if not p.ids:
         return {"action_id": None, "changed": 0, "description": p.describe()}
+    snapshot = store.snapshot(p.ids)  # before the change: trash takes the mail out of the cache
     if p.kind == "archive":
         g.batch_modify(p.ids, remove=[INBOX])
         store.set_labels(p.ids, remove=[INBOX])
@@ -220,7 +282,15 @@ def apply(g: Gmail, store: Store, p: Plan) -> dict:
         g.trash(p.ids)
         store.delete(p.ids)  # the cache mirrors mail outside Trash
         undo = {"untrash": True}
-    aid = store.log_action(p.kind, ", ".join(p.senders), p.describe(), p.ids, undo)
+    meta = {
+        "label": p.label,
+        "source": p.source if p.kind == "move" else None,
+        "target": p.target or None,
+        "senders": [s for s in p.senders if not s.startswith("search: ")][:50],
+        "skipped": {k: v for k, v in p.skipped.items() if v},
+        "refused": p.refused,
+    }
+    aid = store.log_action(p.kind, ", ".join(p.senders), p.describe(), p.ids, undo, meta=meta, snapshot=snapshot)
     return {"action_id": aid, "changed": len(p.ids), "description": p.describe()}
 
 

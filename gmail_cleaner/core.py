@@ -20,10 +20,13 @@ class Account:
     demo: bool = False
 
 
-def open_account(interactive: bool = True) -> Account:
-    """The signed-in Gmail account (GMAIL_API_URL points it at another server, e.g. the fake)."""
+def open_account(email=None, interactive: bool = True) -> Account:
+    """A signed-in Gmail account: `email`, or the current one (GMAIL_API_URL points it at another server, e.g. the
+    fake). `open_account(interactive=...)` and the old positional `open_account(False)` still work."""
+    if isinstance(email, bool):
+        email, interactive = None, email
     base = os.environ.get("GMAIL_API_URL", API)
-    s = requests.Session() if base != API else auth.session(interactive)
+    s = requests.Session() if base != API else auth.session(email, interactive)
     g = Gmail(s, base)
     me = g.profile()["emailAddress"].lower()
     return Account(g, Store.for_account(me), me)
