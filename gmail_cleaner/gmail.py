@@ -210,8 +210,16 @@ class Gmail:
             if not token:
                 return out, newest
 
-    def labels(self) -> list[dict]:
-        return self._call("GET", "/labels").get("labels", [])
+    def labels(self, fresh: bool = False) -> list[dict]:
+        """Your labels, cached for a minute (the web app asks on every page; they rarely change)."""
+        now = time.monotonic()
+        cached = getattr(self, "_labels", None)
+        if fresh or not cached or now - cached[0] > 60:
+            self._labels = (now, self._call("GET", "/labels").get("labels", []))
+        return self._labels[1]
+
+    def _labels_changed(self) -> None:
+        self._labels = None
 
     # ---- changing ----
     def batch_modify(self, ids: list[str], add: list[str] = (), remove: list[str] = ()) -> None:
@@ -223,6 +231,18 @@ class Gmail:
             )
 
     def trash(self, ids: list[str], untrash: bool = False) -> None:
+        """Move to Trash (or back), up to 1,000 messages per request with batchModify: one call instead of one per
+        message, and far less quota (found on a real account: 504 one-by-one trash calls took over 2 minutes).
+        Falls back to the per-message endpoints if Gmail refuses the TRASH label in a batch."""
+        try:
+            if untrash:
+                self.batch_modify(ids, remove=[TRASH])
+            else:
+                self.batch_modify(ids, add=[TRASH])
+            return
+        except GmailError as e:
+            if e.status != 400:
+                raise
         verb = "untrash" if untrash else "trash"
         with ThreadPoolExecutor(self.workers) as pool:
             list(pool.map(lambda i: self._call("POST", f"/messages/{i}/{verb}"), ids))
@@ -231,13 +251,17 @@ class Gmail:
         for lab in self.labels():
             if lab["name"].lower() == name.lower():
                 return lab["id"]
-        return self._call("POST", "/labels", json={"name": name, "labelListVisibility": "labelShow"})["id"]
+        lid = self._call("POST", "/labels", json={"name": name, "labelListVisibility": "labelShow"})["id"]
+        self._labels_changed()
+        return lid
 
     def rename_label(self, lid: str, name: str) -> dict:
+        self._labels_changed()
         return self._call("PATCH", f"/labels/{lid}", json={"name": name})
 
     def delete_label(self, lid: str) -> None:
         """Removes the label from every message; the messages themselves stay."""
+        self._labels_changed()
         self._call("DELETE", f"/labels/{lid}")
 
     def create_filter(self, sender: str | None = None, add: list[str] = (), remove: list[str] = (), query: str | None = None) -> dict:

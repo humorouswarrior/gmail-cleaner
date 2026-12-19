@@ -169,3 +169,31 @@ def test_finance_quick_win_moves_into_a_folder(env):  # noqa: F811
     assert all(fin in mb.messages[i]["labelIds"] and "INBOX" not in mb.messages[i]["labelIds"] for i in p.ids)
     actions.undo(g, store, r["action_id"])
     assert all("INBOX" in mb.messages[i]["labelIds"] for i in p.ids)
+
+
+def test_trash_is_one_batch_request_and_undo_too(env):  # noqa: F811
+    """504 one-by-one trash calls took over 2 minutes on a real account; batchModify does 1,000 per request."""
+    mb, g, store = env
+    calls = []
+    orig = g._call
+    g._call = lambda method, path, **kw: (calls.append((method, path)), orig(method, path, **kw))[1]
+    p = actions.plan(store, "trash", ["promo@fashionhub.com"])
+    r = actions.apply(g, store, p)
+    assert len(p.ids) > 100 and [c for c in calls if "trash" in c[1] or "batchModify" in c[1]] == [("POST", "/messages/batchModify")]
+    assert all("TRASH" in mb.messages[i]["labelIds"] for i in p.ids)
+    calls.clear()
+    actions.undo(g, store, r["action_id"])
+    assert all("TRASH" not in mb.messages[i]["labelIds"] for i in p.ids)
+    assert ("POST", "/messages/batchModify") in calls and not any(c[1].endswith("/untrash") for c in calls)
+
+
+def test_labels_are_cached_but_refreshed_after_changes(env):  # noqa: F811
+    _, g, _ = env
+    calls = []
+    orig = g._call
+    g._call = lambda method, path, **kw: (calls.append(path), orig(method, path, **kw))[1]
+    g.labels()
+    g.labels()
+    assert calls.count("/labels") == 1
+    g.ensure_label("Brand new")
+    assert any(lab["name"] == "Brand new" for lab in g.labels())
