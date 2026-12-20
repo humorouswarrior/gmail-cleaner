@@ -315,6 +315,11 @@ class App:
         force = bool(b.get("force"))
         if _engine_takes_include():
             common = {"include": inc, "force": force, "label": label, "source": source}
+            if kind == "unlabel":  # the label's id (it must exist; removing it from emails never deletes it)
+                try:
+                    common["label_id"] = organize.resolve_folder(self.g, label or "")
+                except organize.OrganizeError as e:
+                    raise ApiError(400, str(e)) from e
         else:  # an older engine: important via its own flag, protected / people / sent through force; starred can't be
             common = {
                 "include_important": "important" in inc,
@@ -1533,7 +1538,7 @@ def api_triage_queue(app: App, q, b):
     return {"queue": rows, "remaining": left}
 
 
-TRIAGE_DECISIONS = ("keep", "archive", "unsubscribe", "move", "trash", "skip", "undo")
+TRIAGE_DECISIONS = ("keep", "archive", "unsubscribe", "move", "trash", "skip", "combo", "undo")
 
 
 def api_triage_decide(app: App, q, b):
@@ -1718,12 +1723,76 @@ def api_triage_new_folder(app: App, q, b):
     if not name:
         raise ApiError(400, "give the new folder a name")
     also_rule = bool(b.get("rule", True))
+    inc = parse_include(b)
 
     def run(job):
-        return fn(app.g, app.store, sender, name, also_rule=also_rule)  # records the decision "move" itself
+        if inc:
+            return fn(app.g, app.store, sender, name, also_rule=also_rule, include=inc)  # records the decision "move" itself
+        return fn(app.g, app.store, sender, name, also_rule=also_rule)
 
     keys = sender_keys([sender]) | ({"rules"} if also_rule else set())
     return app.start("move", f"Triage: {sender} → new folder {name}", run, keys=keys).as_dict()
+
+
+# ---------- triage: several actions at once for one sender (e.g. unsubscribe + trash) ----------
+
+
+def _combo_args(b: dict) -> tuple[str, list, set[str], str]:
+    sender = str(b.get("sender", "")).strip().lower()
+    if not sender:
+        raise ApiError(400, "which sender?")
+    steps = b.get("actions")
+    if not isinstance(steps, list) or not steps:
+        raise ApiError(400, "choose at least one action")
+    scope = str(b.get("scope") or "inbox")
+    return sender, steps, parse_include(b), scope
+
+
+def _triage_fn(name: str):
+    fn = getattr(engine("triage"), name, None)
+    if not fn:
+        raise ApiError(503, "this version can't combine actions in Triage yet")
+    return fn
+
+
+def api_triage_preview(app: App, q, b):
+    """What a combination would do for a sender, step by step (nothing changes)."""
+    sender, steps, inc, scope = _combo_args(b)
+    try:
+        return _triage_fn("preview_combo")(app.g, app.store, sender, steps, include=inc, scope=scope)
+    except (ValueError, actions.ActionError) as e:  # TriageError, ActionError
+        raise ApiError(400, str(e)) from e
+
+
+def api_triage_combo(app: App, q, b):
+    """Do a combination for a sender as one job: unsubscribe first, then label/move/read/star, then archive/trash."""
+    sender, steps, inc, scope = _combo_args(b)
+    mod = engine("triage")
+    run_combo = _triage_fn("run_combo")
+    try:
+        mod.normalize_combo(steps)
+    except ValueError as e:
+        raise ApiError(400, str(e)) from e
+
+    def run(job):
+        return run_combo(
+            app.g, app.store, sender, steps, include=inc, scope=scope, unsubscribe=lambda s: _unsub(app, s), progress=lambda d, t, _k: job.step(d, t)
+        )
+
+    names = ", ".join(str(s.get("kind") if isinstance(s, dict) else s) for s in steps)
+    return app.start("triage", f"Triage: {sender} ({names})", run, keys=sender_keys([sender]), count_ids=False).as_dict()
+
+
+def api_triage_combo_undo(app: App, q, b):
+    """Undo every step of a combination (newest first); the sender comes back to the queue."""
+    ids = b.get("action_ids")
+    if not isinstance(ids, list) or not all(str(i).isdigit() for i in ids) or len(ids) > 20:
+        raise ApiError(400, "action_ids must be a short list of action numbers")
+    sender = str(b.get("sender", "")).strip().lower() or None
+    undo_combo = _triage_fn("undo_combo")
+    keys = {f"undo:{i}" for i in ids} | (sender_keys([sender]) if sender else set())
+    label = f"Undo triage of {sender or 'a sender'}"
+    return app.start("undo", label, lambda j: undo_combo(app.g, app.store, ids, sender=sender), keys=keys).as_dict()
 
 
 # ---------- plain-English commands that do things: preview every step, then run them all ----------
@@ -1882,6 +1951,9 @@ ROUTES = {
     ("GET", "wins/detail"): api_win_detail,
     ("GET", "senders/detail"): api_sender_detail,
     ("POST", "triage/new_folder"): api_triage_new_folder,
+    ("POST", "triage/preview"): api_triage_preview,
+    ("POST", "triage/combo"): api_triage_combo,
+    ("POST", "triage/combo_undo"): api_triage_combo_undo,
     ("GET", "triage/queue"): api_triage_queue,
     ("POST", "triage/decide"): api_triage_decide,
     ("POST", "triage/reset"): api_triage_reset,

@@ -810,3 +810,31 @@ input.locked, select.locked { background: var(--sunken); color: var(--muted); cu
 .hosted-quota { font-variant-numeric: tabular-nums; }
 .menu a.menu-link { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px; color: var(--ink); text-decoration: none; font-size: 13px; border-radius: 6px; }
 .menu a.menu-link:hover, .menu a.menu-link:focus-visible { background: var(--hover); }
+
+/* triage: include toggles and several actions at once */
+.tg-inc { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 14px; }
+.tg-inc > .i { color: var(--muted); }
+.tg-inc-note { margin-left: auto; }
+.tg-combo { margin-top: 16px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: var(--radius); }
+.tg-combo-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.tg-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.tg-chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--ink-2); font: inherit; font-size: 13px; cursor: pointer; }
+.tg-chip:hover { background: var(--hover); }
+.tg-chip.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--accent); }
+.tg-chip.danger.on { border-color: var(--bad); background: var(--bad-soft); color: var(--bad); }
+.tg-cls { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 10px; }
+.tg-cl { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.tg-cl input { min-width: 220px; }
+.tg-combo-foot { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.tg-combo-foot .spacer { flex: 1; }
+.tg-steps { margin: 6px 0 4px; padding-left: 20px; font-size: 13px; }
+.tg-steps li { margin: 3px 0; }
+.tg-steps .i { width: 14px; height: 14px; vertical-align: -2px; margin-right: 4px; color: var(--muted); }
+.tg-combo-confirm .grow { flex: 1; min-width: 0; }
+.tag-menu { width: 210px; }
+.menu.up { top: auto; bottom: calc(100% + 4px); }
+@media (max-width: 640px) {
+  .tg-inc-note { margin-left: 0; }
+  .tg-cl input { min-width: 0; width: 100%; }
+  .tg-cl { flex: 1 1 100%; }
+}

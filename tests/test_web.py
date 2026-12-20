@@ -1290,7 +1290,9 @@ def test_nl_command_and_filter_offline(app, monkeypatch):
     assert p["count"] > 0
     f = c.ok("/api/nl/filter", {"text": "big emails from megastore.com older than a year", "backend": "offline"})
     assert f["spec"]["domain"] == "megastore.com" and f["spec"]["older_than_days"] == 365
-    # no model reachable at all: nl's own fallback, still an answer
+    # no model reachable at all (whatever runs on this machine): nl's own fallback, still an answer
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setattr(web.llm, "available", lambda backend: False)
     f2 = c.ok("/api/nl/filter", {"text": "emails from megastore.com"})
     assert f2["backend"] == "offline" and f2["spec"]["domain"] == "megastore.com"
     # nonsense: a kind 422 with the reason
@@ -2012,3 +2014,132 @@ def test_nl_commands_with_the_real_engine(app):
         assert links and all((x["url"] or "").startswith("https://") or (x["mailto"] or "").startswith("mailto:") for x in links)
     finally:
         _delete_folders(c, "ZzReal")
+
+
+# ---------- Triage: several actions at once; starred / important brought in; star, importance and labels everywhere ----------
+
+
+def test_triage_combo_api(app):
+    c, acc, _ = app
+    s = "deals@megastore.com"
+    inbox = _rows(acc, "SELECT id FROM messages WHERE from_addr=? AND labels LIKE '% INBOX %'", s)
+    assert inbox
+    try:
+        assert c.call("/api/triage/preview", {"sender": s, "actions": ["trash", {"kind": "move", "label": "X"}]})[0] == 400
+        assert c.call("/api/triage/preview", {"sender": s, "actions": []})[0] == 400
+        assert c.call("/api/triage/preview", {"actions": ["read"]})[0] == 400
+        assert c.call("/api/triage/combo", {"sender": s, "actions": ["read", "unread"]})[0] == 400
+        pv = c.ok("/api/triage/preview", {"sender": s, "actions": ["trash", "unsubscribe", "read"]})
+        assert [x["kind"] for x in pv["steps"]] == ["unsubscribe", "read", "trash"] and pv["unsubscribe"]["one_click"]
+        assert pv["steps"][2]["count"] == len(inbox)
+        r = c.job("/api/triage/combo", {"sender": s, "actions": ["trash", "unsubscribe", "read"]})
+        assert r["ok"] and r["unsubscribe"]["method"] == "one-click" and len(r["action_ids"]) == 2
+        assert not _rows(acc, "SELECT id FROM messages WHERE from_addr=? AND labels LIKE '% INBOX %'", s)
+        assert s not in [x["sender"] for x in c.ok("/api/triage/queue?limit=40")["queue"]]
+        assert c.call("/api/triage/combo_undo", {"action_ids": ["x"]})[0] == 400
+        u = c.job("/api/triage/combo_undo", {"action_ids": r["action_ids"], "sender": s})
+        assert sorted(u["undone"]) == sorted(r["action_ids"])
+        assert len(_rows(acc, "SELECT id FROM messages WHERE from_addr=? AND labels LIKE '% INBOX %'", s)) == len(inbox)
+    finally:
+        c.ok("/api/triage/reset", {})
+
+
+def test_triage_includes_starred_on_request_and_new_endpoints_need_the_token(app):
+    c, acc, _ = app
+    friend = "alex.morgan@gmail.com"
+    starred = _rows(acc, "SELECT id FROM messages WHERE from_addr=? AND labels LIKE '% INBOX %' AND labels LIKE '% STARRED %'", friend)
+    total = _rows(acc, "SELECT id FROM messages WHERE from_addr=? AND labels LIKE '% INBOX %'", friend)
+    assert starred
+    q = {x["sender"]: x for x in c.ok("/api/triage/queue?limit=40")["queue"]}
+    if friend in q:
+        assert q[friend]["held"]["starred_in_inbox"] == len(starred)
+    move = [{"kind": "move", "label": "TriageStar"}]
+    assert c.ok("/api/triage/preview", {"sender": friend, "actions": move})["left_alone"]["starred"] == len(starred)
+    assert c.ok("/api/triage/preview", {"sender": friend, "actions": move, "include": ["starred"]})["steps"][0]["count"] == len(total)
+    assert c.call("/api/triage/preview", {"sender": friend, "actions": move, "include": ["everything"]})[0] == 400
+    for path, body in [
+        ("/api/triage/preview", {"sender": friend, "actions": ["read"]}),
+        ("/api/triage/combo", {"sender": friend, "actions": ["read"]}),
+        ("/api/triage/combo_undo", {"action_ids": [1]}),
+    ]:
+        assert c.call(path, body, token=False)[0] == 403, path
+        assert c.call(path, body, token="f" * 32)[0] == 403, path
+        assert c.call(path, body, host="evil.example.com")[0] == 403, path
+
+
+def test_important_and_label_actions_through_plan(app):
+    c, acc, srv = app
+    s = "orders@shopfast.com"
+    ids = [r["id"] for r in _rows(acc, "SELECT id FROM messages WHERE from_addr=? LIMIT 4", s)]
+    done = []
+    try:
+        p = c.ok("/api/plan", {"kind": "important", "target": {"ids": ids}})
+        assert p["count"] == len(ids)
+        done.append(c.job("/api/apply", {"plan_id": p["plan_id"]})["action_id"])
+        assert all(" IMPORTANT " in r["labels"] for r in _rows(acc, f"SELECT labels FROM messages WHERE id IN ({','.join('?' * len(ids))})", *ids))
+        p = c.ok("/api/plan", {"kind": "label", "target": {"ids": ids}, "label": "WebTagged"})
+        done.append(c.job("/api/apply", {"plan_id": p["plan_id"]})["action_id"])
+        assert c.call("/api/plan", {"kind": "unlabel", "target": {"ids": ids}, "label": "Nope Nope"})[0] == 400
+        assert c.call("/api/plan", {"kind": "unlabel", "target": {"ids": ids}, "label": "inbox"})[0] == 400
+        p = c.ok("/api/plan", {"kind": "unlabel", "target": {"ids": ids[:2]}, "label": "WebTagged"})
+        assert p["count"] == 2
+        done.append(c.job("/api/apply", {"plan_id": p["plan_id"]})["action_id"])
+        tagged = lid(acc, "WebTagged")
+        assert len(_rows(acc, "SELECT id FROM messages WHERE labels LIKE ?", f"% {tagged} %")) == len(ids) - 2
+        p = c.ok("/api/plan", {"kind": "unimportant", "target": {"ids": ids}})
+        done.append(c.job("/api/apply", {"plan_id": p["plan_id"]})["action_id"])
+        assert any(h["kind"] == "unlabel" for h in c.ok("/api/history")["actions"])
+    finally:
+        for aid in reversed(done):
+            c.job("/api/undo", {"action_id": aid})
+        _delete_folders(c, "WebTagged")
+
+
+def test_triage_combo_and_filter_star_in_a_browser(app):
+    c, acc, _ = app
+    proc, prof, b = _start_browser()
+    try:
+        b.send("Emulation.setDeviceMetricsOverride", width=1400, height=900, deviceScaleFactor=1, mobile=False)
+        b.send("Page.navigate", url=c.url + "/")
+        b.wait("document.querySelectorAll('#wins .win').length > 2")
+        b.js("document.querySelector('.tabs button[data-tab=triage]').click()")
+        b.wait("document.querySelector('#tg-card .tg-card') !== null && document.querySelectorAll('#tg-combo .tg-chip').length > 4", 20)
+        key = "document.dispatchEvent(new KeyboardEvent('keydown', {key: '%s', shiftKey: %s, bubbles: true})); 'ok'"
+        # Shift+R and Shift+T: mark read + trash, both chips on; Shift+M turns trash off (they contradict)
+        b.js(key % ("R", "true"))
+        b.js(key % ("T", "true"))
+        assert b.js("[...document.querySelectorAll('#tg-combo .tg-chip.on')].map(x => x.dataset.combo).join(',')") == "read,trash"
+        b.js(key % ("M", "true"))
+        on = b.js("[...document.querySelectorAll('#tg-combo .tg-chip.on')].map(x => x.dataset.combo).sort().join(',')")
+        assert on == "move,read", on
+        b.js("{ const i = document.querySelector('#tg-cl-move'); i.value = 'TriageCombo/Box'; i.dispatchEvent(new Event('input')); } 'ok'")
+        b.js("document.querySelector('#tg-do-all').click()")
+        b.wait("document.querySelector('#tg-card .tg-combo-confirm') !== null", 15)
+        assert "2 steps" in b.js("document.querySelector('#tg-card .tg-combo-confirm').textContent")
+        _shots(b, "triage-combo")
+        b.js(key % ("Escape", "false"))
+        b.wait("document.querySelector('#tg-card .tg-combo-confirm') === null", 5)
+        # the include toggles show when the sender has starred or important mail
+        assert b.js("document.querySelector('#tg-combo') !== null")
+        # Filter: pick two emails, then Star from the bulk bar's menu: the usual preview
+        b.js("document.querySelector('.tabs button[data-tab=filter]').click()")
+        b.js("const i = document.querySelector('#fl-domain'); i.value = 'megastore.com'; i.dispatchEvent(new Event('input')); 'ok'")
+        b.wait("document.querySelectorAll('#filter-table tbody tr').length > 1", 10)
+        b.js("document.querySelectorAll('#filter-table tbody input[type=checkbox]')[0].click()")
+        b.js("document.querySelectorAll('#filter-table tbody input[type=checkbox]')[1].click()")
+        b.js("document.querySelector('#bulk-more').click()")
+        b.wait("document.querySelector('#bulk-more-wrap .tag-menu') !== null", 5)
+        _shots(b, "bulk-tags-menu", full=False)
+        b.js("[...document.querySelectorAll('#bulk-more-wrap .tag-menu button')].find(x => x.textContent === 'Star').click()")
+        b.wait("document.querySelector('#dlg').open && document.querySelector('#dlg .plan-count') !== null", 10)
+        assert "star" in b.js("document.querySelector('#dlg .plan-desc').textContent")
+        b.js("document.querySelector('#dlg-cancel').click()")
+        b.wait("!document.querySelector('#dlg').open", 5)
+        # Senders rows have the same menu
+        b.js("document.querySelector('.tabs button[data-tab=senders]').click()")
+        b.wait("document.querySelectorAll('#senders-table .row-actions .more-btn').length > 2", 10)
+        assert b.errors() == []
+    finally:
+        proc.terminate()
+        shutil.rmtree(prof, ignore_errors=True)
+        c.ok("/api/triage/reset", {})

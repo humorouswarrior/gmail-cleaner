@@ -31,9 +31,21 @@ KINDS = {
     "unread": "mark as unread",
     "star": "add a star",
     "unstar": "remove the star",
+    "important": "mark as important",
+    "unimportant": "mark as not important",
+    "unlabel": "remove a label (the label itself is kept)",
 }
 # harmless changes (nothing leaves a folder or the inbox): they apply to starred and important mail too
-GENTLE = ("label", "unread", "star", "unstar")
+GENTLE = ("label", "unread", "star", "unstar", "important", "unimportant", "unlabel")
+# the conditions on a message's labels that make a kind worth doing (the rest would change nothing)
+NEEDS = {
+    "read": (UNREAD, True),
+    "unread": (UNREAD, False),
+    "star": (STARRED, False),
+    "unstar": (STARRED, True),
+    "important": (IMPORTANT, False),
+    "unimportant": (IMPORTANT, True),
+}
 DAY = 86400
 
 
@@ -85,6 +97,7 @@ class Plan:
     source: str = "INBOX"  # for a move: INBOX, a folder's label id, or ALL (all mail)
     skipped_ids: dict = field(default_factory=dict)  # reason -> ids left alone (for the "left alone" panel)
     target: str = ""  # how the plan was made, in words, for search / filter / selection plans
+    label_id: str | None = None  # for unlabel: the label's id (resolved by the caller from its name)
 
     def skip(self, reason: str, mid: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -117,6 +130,7 @@ class Plan:
             "source": self.source,
             "target": self.target,
             "description": self.describe(),
+            "label_id": self.label_id,
             "includable": [k for k in INCLUDE_KEYS if self.skipped.get(k)],
             "include_keys": dict(INCLUDE_KEYS),
         }
@@ -144,14 +158,12 @@ def plan(
     label: str | None = None,
     source: str = INBOX,
     include=None,
+    label_id: str | None = None,
 ) -> Plan:
     inc = includes(include, include_important, force)
-    if kind not in KINDS:
-        raise ActionError(f"unknown action {kind!r} (choose from {', '.join(KINDS)})")
-    if kind in ("label", "move") and not (label or "").strip():
-        raise ActionError("give a folder (label) name")
+    _check(kind, label, label_id)
     wrote_to, protected = guarded_people(store), store.protected()
-    p = Plan(kind, [s.lower() for s in senders], [], {"starred": 0, "important": 0}, {}, label, source)
+    p = Plan(kind, [s.lower() for s in senders], [], {"starred": 0, "important": 0}, {}, label, source, label_id=label_id)
     for sender in p.senders:
         held = (sender in protected and "protected" not in inc) or (sender in wrote_to and "people" not in inc and sender not in protected)
         if held:
@@ -170,14 +182,12 @@ def plan(
         if inbox_only or kind == "archive":
             where += " AND labels LIKE '% INBOX %'"
         where += _source_where(kind, source)
-        if kind == "read":
-            where += " AND labels LIKE '% UNREAD %'"
-        elif kind == "unread":
-            where += " AND labels NOT LIKE '% UNREAD %'"
-        elif kind == "star":
-            where += " AND labels NOT LIKE '% STARRED %'"
-        elif kind == "unstar":
-            where += " AND labels LIKE '% STARRED %'"
+        if kind in NEEDS:
+            lab, present = NEEDS[kind]
+            where += f" AND labels {'' if present else 'NOT '}LIKE '% {lab} %'"
+        elif kind == "unlabel":
+            where += " AND labels LIKE ?"
+            args += (f"% {label_id} %",)
         with store.db() as c:
             rows = c.execute(f"SELECT id, labels FROM messages WHERE from_addr=? {where}", (sender, *args)).fetchall()
         _keep_safe(p, rows, kind, include=inc)
@@ -205,13 +215,11 @@ def _screen(p: Plan, rows, kind: str, source: str, inc: set[str], store: Store) 
     wrote_to, protected = guarded_people(store), store.protected()
     safe = []
     for r in rows:
-        if kind == "read" and " UNREAD " not in r["labels"]:
+        if kind in NEEDS and (f" {NEEDS[kind][0]} " in r["labels"]) != NEEDS[kind][1]:
             continue
         if kind == "archive" and " INBOX " not in r["labels"]:
             continue
-        if (kind == "unread" and " UNREAD " in r["labels"]) or (kind == "star" and " STARRED " in r["labels"]):
-            continue
-        if kind == "unstar" and " STARRED " not in r["labels"]:
+        if kind == "unlabel" and f" {p.label_id} " not in r["labels"]:
             continue
         if kind == "move" and source != ALL_MAIL and f" {source} " not in r["labels"]:
             continue
@@ -235,11 +243,20 @@ def _rows_for(store: Store, ids: list[str]) -> list:
     return rows
 
 
-def _check(kind: str, label: str | None) -> None:
+def _is_user_label(label_id: str) -> bool:
+    return label_id.startswith("Label_") or not label_id.isupper()
+
+
+def _check(kind: str, label: str | None, label_id: str | None = None) -> None:
     if kind not in KINDS:
         raise ActionError(f"unknown action {kind!r} (choose from {', '.join(KINDS)})")
-    if kind in ("label", "move") and not (label or "").strip():
+    if kind in ("label", "move", "unlabel") and not (label or "").strip():
         raise ActionError("give a folder (label) name")
+    if kind == "unlabel":
+        if not label_id:
+            raise ActionError(f"no label called {label!r}")
+        if not _is_user_label(label_id):  # INBOX, STARRED, IMPORTANT… have their own actions (archive, unstar, unimportant)
+            raise ActionError(f"{label!r} isn't one of your labels")
 
 
 def plan_ids(
@@ -253,15 +270,16 @@ def plan_ids(
     source: str = INBOX,
     target: str | None = None,
     include=None,
+    label_id: str | None = None,
 ) -> Plan:
     """A plan for chosen messages (a selection, or what a filter matched), through the same guardrails."""
     inc = includes(include, include_important, force)
-    _check(kind, label)
+    _check(kind, label, label_id)
     ids = list(dict.fromkeys(str(i) for i in ids))
     if not ids:
         raise ActionError("choose at least one email")
     n = len(ids)
-    p = Plan(kind, [], [], {}, {}, label, source, target=target or f"selected ({n:,} chosen)")
+    p = Plan(kind, [], [], {}, {}, label, source, target=target or f"selected ({n:,} chosen)", label_id=label_id)
     p.senders = sorted({r["from_addr"] for r in _rows_for(store, ids)})
     _screen(p, _rows_for(store, ids), kind, source, inc, store)
     return p
@@ -295,10 +313,11 @@ def plan_query(
     limit: int = 20000,
     source: str = INBOX,
     include=None,
+    label_id: str | None = None,
 ) -> Plan:
     """A plan for every message a Gmail search finds (e.g. "older_than:2y category:promotions")."""
     inc = includes(include, include_important, force)
-    _check(kind, label)
+    _check(kind, label, label_id)
     if not query.strip():
         raise ActionError("give a Gmail search")
     ids = list(g.list_ids(query=query, limit=limit))
@@ -314,6 +333,7 @@ def plan_query(
         label,
         source,
         target=f"matching the search '{query}'",
+        label_id=label_id,
     )
     _screen(p, _rows_for(store, ids), kind, source, inc, store)
     return p
@@ -343,6 +363,18 @@ def apply(g: Gmail, store: Store, p: Plan) -> dict:
         g.batch_modify(p.ids, remove=[STARRED])
         store.set_labels(p.ids, remove=[STARRED])
         undo = {"add": [STARRED]}
+    elif p.kind == "important":
+        g.batch_modify(p.ids, add=[IMPORTANT])
+        store.set_labels(p.ids, add=[IMPORTANT])
+        undo = {"remove": [IMPORTANT]}
+    elif p.kind == "unimportant":
+        g.batch_modify(p.ids, remove=[IMPORTANT])
+        store.set_labels(p.ids, remove=[IMPORTANT])
+        undo = {"add": [IMPORTANT]}
+    elif p.kind == "unlabel":  # the label stays; only these emails lose it
+        g.batch_modify(p.ids, remove=[p.label_id])
+        store.set_labels(p.ids, remove=[p.label_id])
+        undo = {"add": [p.label_id]}
     elif p.kind == "label":
         lid = g.ensure_label(p.label)
         g.batch_modify(p.ids, add=[lid])

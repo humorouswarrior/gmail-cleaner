@@ -24,7 +24,7 @@ import time
 from . import actions, filters, llm, organize
 from .store import Store
 
-ACTION_KINDS = ("archive", "read", "trash", "label", "move", "mark_unread", "star", "unstar")
+ACTION_KINDS = ("archive", "read", "trash", "label", "move", "mark_unread", "star", "unstar", "important", "unimportant", "unlabel")
 RULE_KINDS = ("archive", "read", "trash", "label", "move")  # "always ..." turns these into a rule
 FOLDER_KINDS = ("create_folder", "rename_folder", "delete_folder", "merge_folders")
 OTHER_KINDS = ("unsubscribe", "protect", "retention")
@@ -184,7 +184,9 @@ _COMMON = (
 FILTER_SYSTEM = "You turn a plain-English description of emails into a structured filter for a Gmail clean-up tool. " + _COMMON + UNTRUSTED
 COMMAND_SYSTEM = (
     "You turn a plain-English instruction into structured actions for a Gmail clean-up tool. kind: archive (out of the "
-    "inbox), read (mark as read), mark_unread, star, unstar, trash (move to Trash; use it for 'delete' of emails; only "
+    "inbox), read (mark as read), mark_unread, star, unstar, important (mark as important), unimportant (mark as not "
+    "important), unlabel (remove the label named in folder from the emails; the label itself is kept), trash (move to "
+    "Trash; use it for 'delete' of emails; only "
     "when the user asks to trash, delete or clean up), label (add a folder label, keep in place), move (to a folder, out "
     "of the inbox or the source), filter (just show the emails), rule (when the user says 'always', 'from now on', "
     "'automatically': future mail is handled too; set rule_action to move, label, archive or read), create_folder (name), "
@@ -455,7 +457,7 @@ def _work_labels(labels) -> dict[str, str]:
 
 def _include(text: str, kind: str) -> list[str]:
     """Starred or important mail is brought in only when the user's own sentence asks for it (never the model)."""
-    if kind in ("label", "star", "unstar", "mark_unread", "filter"):
+    if kind in ("label", "star", "unstar", "mark_unread", "filter", "important", "unimportant", "unlabel"):
         return []
     inc = []
     for what in ("starred", "important"):
@@ -491,7 +493,8 @@ def _step(raw: dict, text: str, work: dict[str, str], store, me, unsure: list[st
         explain.append(TRASH_NOTE)
     if kind not in STEP_KINDS:
         raise NLError(
-            "I can archive, mark read or unread, star, trash, label, move, set up a rule, show emails, create, rename, delete "
+            "I can archive, mark read or unread, star, mark important, add or remove a label, trash, move, set up a rule, "
+            "show emails, create, rename, delete "
             f"or merge folders, unsubscribe, protect a sender or tidy a folder's old mail; not {str(kind)[:40]!r}"
         )
     # the model may only trash what the user asked to trash (an email's text can't talk it into it)
@@ -533,6 +536,10 @@ def _step(raw: dict, text: str, work: dict[str, str], store, me, unsure: list[st
         if label.lower() not in _folder_names(work):
             explain.append(f"The folder {label} will be created.")
             work[f"new:{label}"] = label
+    if kind == "unlabel":
+        if not raw.get("folder"):
+            raise NLError("which label? e.g. 'remove label Promo from news@shop.com'")
+        label = _folder(raw["folder"], work, existing=True)
     if kind == "move":
         src = raw.get("source") if isinstance(raw.get("source"), str) else ""
         src = src.strip()
@@ -705,6 +712,12 @@ def _what(phrase: str, raw: dict, folders: dict[str, str]) -> None:
 
 
 FOLDER_VERBS = [
+    # labels on emails (before the folder verbs: "remove label X from …" isn't deleting the label X)
+    ("unlabel", re.compile(r"^(?:remove|take off|untag)\s+(?:the\s+)?(?:label|tag)\s+(.{1,200}?)\s+from\s+(.{1,300})$", re.I)),
+    ("label", re.compile(r"^(?:add|put)\s+(?:the\s+)?(?:label|tag)\s+(.{1,200}?)\s+(?:to|on)\s+(.{1,300})$", re.I)),
+    ("unimportant", re.compile(r"^mark\s+(.{1,300}?)\s+(?:as\s+)?(?:not important|unimportant)$", re.I)),
+    ("unimportant", re.compile(r"^(?:unmark|remove)\s+(?:the\s+)?important(?:\s+(?:mark|marker|flag))?\s+(?:from|on)\s+(.{1,300})$", re.I)),
+    ("important", re.compile(r"^mark\s+(.{1,300}?)\s+(?:as\s+)?important$", re.I)),
     ("create_folder", re.compile(r"^(?:create|make|add|new)\s+(?:a\s+)?(?:new\s+)?(?:folder|label)\s+(?:called\s+|named\s+)?(.{1,200})$", re.I)),
     ("create_folder", re.compile(r"^(?:create|make|add)\s+(?:a\s+)?(?:new\s+)?(.{1,200}?)\s+(?:folder|label)$", re.I)),
     ("rename_folder", re.compile(r"^rename\s+(?:the\s+)?(?:folder\s+|label\s+)?(.{1,200}?)\s+(?:folder\s+)?(?:to|as|into)\s+(.{1,200})$", re.I)),
@@ -750,6 +763,9 @@ def _offline_folder_verbs(t: str, folders: dict[str, str]) -> dict | None:
             raw["folder"], raw["new_name"] = _clean_name(m.group(1)), _clean_name(m.group(2))
         elif kind == "delete_folder":
             raw["folder"] = _clean_name(m.group(1))
+        elif kind in ("label", "unlabel"):
+            raw["folder"] = _clean_name(m.group(1))
+            _what(m.group(2).lower(), raw, folders)
         elif kind == "merge_folders":
             names = [_clean_name(x) for x in re.split(r"\s*(?:,|\band\b|&)\s*", m.group(1)) if _clean_name(x)][:MAX_FOLDERS]
             into = _clean_name(m.group(2))
@@ -909,6 +925,9 @@ def _describe(raw: dict) -> str:
         "mark_unread": "Mark as unread",
         "star": "Star",
         "unstar": "Remove the star from",
+        "important": "Mark as important",
+        "unimportant": "Mark as not important",
+        "unlabel": f"Remove the label {raw.get('folder')} from",
         "trash": "Move to Trash",
         "delete": "Move to Trash",
         "label": f"Label as {raw.get('folder')}",
@@ -1011,6 +1030,14 @@ def to_plan(g, store: Store, me: str, cmd: dict, labels=None, **kw) -> actions.P
     else:
         lid = _folder_names(labels).get(src.lower()) if labels else None
         source = lid or organize.resolve_folder(g, src)
+    if kind == "unlabel":  # the label must exist; removing it from emails never deletes it
+        lid = _folder_names(labels).get((label or "").lower()) if isinstance(labels, dict) else None
+        if not lid or lid.startswith("new:"):
+            try:
+                lid = organize.resolve_folder(g, label or "")
+            except organize.OrganizeError as e:
+                raise NLError(str(e)) from e
+        kw = {**kw, "label_id": lid}
     t = cmd["target"]
     if "senders" in t:
         return actions.plan(store, kind, t["senders"], label=label, source=source, **kw)

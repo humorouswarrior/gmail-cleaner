@@ -406,6 +406,7 @@ function renderSenders() {
         ib("eye", "View their emails", () => openFilter({ from: s.from_addr })),
         ib("archive", "Archive", () => act("archive", [s.from_addr])),
         ib("move", "Move to a folder…", () => moveDialog({ senders: [s.from_addr] })),
+        tagsMenu({ senders: [s.from_addr] }),
         s.has_unsubscribe ? ib("bell-off", "Unsubscribe in one click", () => unsubscribe(s.from_addr)) : null,
         ib("trash", "Move to Trash", () => act("trash", [s.from_addr]), "danger"),
         h("button", { class: "icon-btn row-caret" + (S.open.has(s.from_addr) ? " open" : ""), type: "button", "aria-expanded": String(S.open.has(s.from_addr)),
@@ -451,6 +452,8 @@ async function fillDetail(addr) {
     h("div", { class: "row" },
       h("button", { class: "btn sm", type: "button", onclick: () => act("read", [addr]) }, "Mark all read"),
       h("button", { class: "btn sm", type: "button", onclick: () => labelDialog({ senders: [addr] }) }, "Label…"),
+      h("span", { class: "more-wrap" }, h("button", { class: "btn sm more-btn", type: "button", "aria-haspopup": "menu",
+        onclick: (e) => openTagMenu(e.currentTarget.parentNode, { senders: [addr] }) }, icon("bookmark"), "Star, important, labels…")),
       h("button", { class: "btn sm", type: "button", onclick: () => filterDialog(addr) }, "Skip inbox from now on…"),
       h("button", { class: "btn sm", type: "button", onclick: () => protect(addr, !d.protected) }, d.protected ? "Unprotect" : "Protect"),
       h("button", { class: "btn sm", type: "button", onclick: () => { showTab("rules"); $("#r-pattern").value = addr; $("#r-pattern").focus(); } }, "Make a rule…"),
@@ -613,6 +616,35 @@ async function labelDialog(target) {
   const to = h("input", { list: "folder-list", placeholder: "Receipts" });
   if (await ask("Add a label", [h("label", {}, "Label", to), h("p", { class: "muted small" }, "The mail stays where it is (inbox included).")], "Preview") && to.value.trim())
     planApply({ kind: "label", target, label: to.value.trim() });
+}
+async function unlabelDialog(target) {
+  await loadFolders();
+  const from = h("input", { list: "folder-list", placeholder: "Receipts", "aria-label": "Label to remove" });
+  if (await ask("Remove a label", [h("label", {}, "Label", from), h("p", { class: "muted small" }, "Only these emails lose the label; the label itself (and its other emails) stay.")], "Preview") && from.value.trim())
+    planApply({ kind: "unlabel", target, label: from.value.trim() });
+}
+// stars, importance, read state and labels: one small menu for any target (senders, chosen emails, a filter)
+const TAG_ITEMS = [["star", "bookmark", "Star"], ["unstar", "bookmark", "Remove the star"], ["important", "info", "Mark important"], ["unimportant", "info", "Mark not important"],
+  ["read", "check", "Mark read"], ["unread", "mail", "Mark unread"]];
+function tagMenuItems(target) {
+  const item = (ic, text, fn) => h("button", { type: "button", role: "menuitem", onclick: () => { closeFolderMenu(); fn(); } }, icon(ic), text);
+  return [...TAG_ITEMS.map(([kind, ic, text]) => item(ic, text, () => planApply({ kind, target }))),
+    h("div", { class: "sep" }),
+    item("tag", "Add a label…", () => labelDialog(target)),
+    item("tag", "Remove a label…", () => unlabelDialog(target))];
+}
+function openTagMenu(wrap, target, up = false) {
+  const was = openMenu && openMenu.parentNode === wrap;
+  closeFolderMenu();
+  if (was) return;
+  openMenu = h("div", { class: "menu fd-menu tag-menu" + (up ? " up" : ""), role: "menu" }, ...tagMenuItems(target));
+  wrap.append(openMenu);
+  $("button", openMenu).focus();
+}
+function tagsMenu(target, title = "Star, importance, labels…") {
+  const wrap = h("span", { class: "more-wrap" });
+  wrap.append(h("button", { class: "icon-btn more-btn", type: "button", title, "aria-label": title, "aria-haspopup": "menu", onclick: () => openTagMenu(wrap, target) }, icon("bookmark")));
+  return wrap;
 }
 async function filterDialog(addr) {
   await loadFolders();
@@ -1071,6 +1103,7 @@ async function loadLargest() {
         ib("archive", "Archive", () => planApply({ kind: "archive", target: t })),
         ib("move", "Move to a folder…", () => moveDialog(t)),
         ib("tag", "Label…", () => labelDialog(t)),
+        tagsMenu(t),
         ib("trash", "Move to Trash", () => planApply({ kind: "trash", target: t }), "danger")));
   }));
   $("#largest-empty").classList.toggle("hidden", r.messages.length > 0);
@@ -1081,7 +1114,8 @@ async function loadLargest() {
 }
 
 // ---------- history: a timeline with the details of every step ----------
-const KIND_ICON = { archive: "archive", trash: "trash", move: "move", label: "tag", read: "check", filter: "filter", unsubscribe: "bell-off", structure: "folder", rule: "bolt", untrash: "undo" };
+const KIND_ICON = { archive: "archive", trash: "trash", move: "move", label: "tag", read: "check", filter: "filter", unsubscribe: "bell-off", structure: "folder", rule: "bolt", untrash: "undo",
+  star: "bookmark", unstar: "bookmark", important: "info", unimportant: "info", unlabel: "tag", unread: "mail" };
 async function refreshHistory() {
   const q = new URLSearchParams();
   if ($("#h-kind").value) q.set("kind", $("#h-kind").value);
@@ -2075,9 +2109,10 @@ function renderSafeButton() {
 // ---------- the command bar ----------
 const CMD_KIND = { archive: "Archive", trash: "Move to Trash", move: "Move", label: "Label", read: "Mark read", unsubscribe: "Unsubscribe", filter: "Show emails", show: "Show emails",
   create_folder: "Create folder", rename_folder: "Rename folder", delete_folder: "Delete folder", merge_folders: "Merge folders", mark_unread: "Mark unread",
-  star: "Star", unstar: "Unstar", retention: "Clean-up rule", protect: "Protect", plan: "Several steps", rule: "New rule" };
+  star: "Star", unstar: "Unstar", retention: "Clean-up rule", protect: "Protect", plan: "Several steps", rule: "New rule",
+  important: "Mark important", unimportant: "Mark not important", unlabel: "Remove label", unread: "Mark unread", combo: "Several actions" };
 const STEP_ICON = { create_folder: "plus", rename_folder: "folder", delete_folder: "trash", merge_folders: "folders", mark_unread: "mail", star: "bookmark", unstar: "bookmark",
-  retention: "timer", protect: "shield", rule: "bolt" };
+  retention: "timer", protect: "shield", rule: "bolt", important: "info", unimportant: "info", unlabel: "tag" };
 // the plain actions keep the full preview dialog; everything else (folders, stars, several steps, …) is previewed step by step in the bar
 const FOLDERISH = new Set(["create_folder", "rename_folder", "delete_folder", "merge_folders", "protect", "retention", "rule"]);
 const CLASSIC = new Set(["archive", "trash", "move", "label", "read"]);
@@ -2293,7 +2328,117 @@ function renderTriage() {
     sug || sugTitle ? h("div", { class: "tg-sug" }, icon("spark"), "Suggested: ", h("b", {}, sugTitle || (opts.find((o) => o.key === sug) || {}).label || sug), why ? h("span", { class: "muted" }, " — " + why) : null) : null,
     h("div", { class: "tg-btns" }, opts.map((o) => h("button", { class: "btn tg-btn" + (o.key === sug ? " suggested" : "") + (o.key === "trash" ? " danger" : ""), type: "button", "data-key": o.key,
       onclick: () => triageDecide(o.key) }, icon(TG_ICON[o.key] || "spark"), h("span", {}, o.label || o.key), shortcut(o.key) ? h("kbd", {}, shortcut(o.key).toUpperCase()) : null))),
+    tgIncludeRow(s),
+    tgComboBox(s, opts),
     h("div", { id: "tg-confirm" })));
+}
+// ---- starred and important mail: left alone unless ticked (a move takes them along unless you untick)
+const TG_HELD = [["starred", "starred"], ["important", "important"]];
+function tgHeld(s, k) { const hd = s.held || {}; return hd[k] || 0; }
+function tgIncludeRow(s) {
+  s._inc = s._inc || {};
+  const boxes = TG_HELD.filter(([k]) => tgHeld(s, k)).map(([k, word]) => {
+    const box = h("input", { type: "checkbox", id: "tg-inc-" + k, checked: s._inc[k] === true, onchange: (e) => {
+      s._inc[k] = e.target.checked;
+      const pend = S.tg.pending;
+      if (pend && pend.rerun) pend.rerun();
+    } });
+    return h("label", { class: "check small" }, box, `Include ${word} (${fmtN(tgHeld(s, k))})`);
+  });
+  if (!boxes.length) return null;
+  return h("div", { class: "tg-inc" }, icon("shield"), h("span", { class: "muted small" }, "Starred and important mail is left alone unless included:"), ...boxes,
+    h("span", { class: "muted small tg-inc-note" }, "Moves include them unless you untick."));
+}
+// what to include for these actions: your ticks, else starred + important come along on a move (harmless) only
+function tgInclude(s, kinds) {
+  s._inc = s._inc || {};
+  const movey = kinds.some((k) => k === "move" || k === "new");
+  const out = [];
+  for (const [k] of TG_HELD) {
+    if (s._inc[k] === undefined && movey && tgHeld(s, k)) { s._inc[k] = true; const b = $("#tg-inc-" + k); if (b) b.checked = true; }
+    if (s._inc[k]) out.push(k);
+  }
+  return out;
+}
+// ---- several actions at once: unsubscribe + trash, move + mark read, …
+const TG_COMBO = [
+  ["unsubscribe", "bell-off", "Unsubscribe", "u"], ["read", "check", "Mark read", "r"], ["star", "bookmark", "Star", "s"], ["unstar", "bookmark", "Unstar", ""],
+  ["important", "info", "Important", "i"], ["unimportant", "info", "Not important", ""], ["label", "tag", "Add label", "l"], ["unlabel", "tag", "Remove label", ""],
+  ["move", "move", "Move to", "m"], ["archive", "archive", "Archive", "a"], ["trash", "trash", "Trash", "t"]];
+const TG_NEEDS_LABEL = new Set(["label", "unlabel", "move"]);
+// picking one of these turns the others off (they'd contradict it or be undone by it)
+const TG_CLASH = { trash: ["move", "label", "unlabel", "star", "unstar", "important", "unimportant", "archive"], move: ["trash", "archive"], archive: ["trash", "move"],
+  read: [], star: ["unstar", "trash"], unstar: ["star", "trash"], important: ["unimportant", "trash"], unimportant: ["important", "trash"], label: ["trash"], unlabel: ["trash"] };
+function tgComboKinds(s) { return [...(s._combo || new Map()).keys()]; }
+function tgComboToggle(s, kind) {
+  s._combo = s._combo || new Map();
+  if (s._combo.has(kind)) s._combo.delete(kind);
+  else {
+    for (const k of TG_CLASH[kind] || []) s._combo.delete(k);
+    for (const [k, list] of Object.entries(TG_CLASH)) if (list.includes(kind)) s._combo.delete(k);
+    const g = s.suggestion && typeof s.suggestion === "object" ? s.suggestion : {};
+    const def = kind === "move" ? ((tgOptions(s).find((o) => o.key === "move") || {}).folder || (g.rule && g.rule.folder) || "") : "";
+    s._combo.set(kind, def);
+  }
+  renderTgCombo(s);
+  if (TG_NEEDS_LABEL.has(kind) && s._combo.has(kind) && !s._combo.get(kind)) { const inp = $(`#tg-cl-${kind}`); if (inp) inp.focus(); }
+}
+function tgComboBox(s, opts) {
+  const box = h("div", { class: "tg-combo", id: "tg-combo" });
+  queueMicrotask(() => renderTgCombo(s, opts));
+  return box;
+}
+function renderTgCombo(s) {
+  const box = $("#tg-combo");
+  if (!box) return;
+  s._combo = s._combo || new Map();
+  const hasUnsub = tgOptions(s).some((o) => o.key === "unsubscribe");
+  const chips = TG_COMBO.filter(([k]) => k !== "unsubscribe" || hasUnsub).map(([k, ic, text, key]) => h("button", {
+    class: "chip tg-chip" + (s._combo.has(k) ? " on" : "") + (k === "trash" ? " danger" : ""), type: "button", "data-combo": k, "aria-pressed": String(s._combo.has(k)),
+    title: key ? `Shift+${key.toUpperCase()}` : "", onclick: () => tgComboToggle(s, k) }, icon(ic), text));
+  const inputs = [...s._combo.entries()].filter(([k]) => TG_NEEDS_LABEL.has(k)).map(([k, v]) => h("label", { class: "tg-cl" },
+    { label: "Add label", unlabel: "Remove label", move: "Move to" }[k],
+    h("input", { id: `tg-cl-${k}`, list: "folder-list", value: v || "", placeholder: k === "move" ? "Folder, e.g. Shopping/Amazon" : "Label", autocomplete: "off",
+      oninput: (e) => s._combo.set(k, e.target.value), onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); triageComboPreview(s); } } })));
+  const n = s._combo.size;
+  const scope = h("select", { id: "tg-scope", "aria-label": "Which of their emails", onchange: (e) => { s._scope = e.target.value; } },
+    h("option", { value: "inbox", selected: (s._scope || "inbox") === "inbox" }, "their inbox mail"), h("option", { value: "all", selected: s._scope === "all" }, "all their mail"));
+  box.replaceChildren(
+    h("div", { class: "tg-combo-head" }, h("b", {}, "Do several at once"), h("span", { class: "muted small" }, "Pick actions (or Shift + their key), then Do all. Unsubscribe runs first, trash or archive last.")),
+    h("div", { class: "tg-chips" }, chips),
+    inputs.length ? h("div", { class: "tg-cls" }, inputs) : null,
+    h("div", { class: "tg-combo-foot" }, h("span", { class: "muted small" }, "On "), scope, h("span", { class: "spacer" }),
+      h("button", { class: "btn sm primary", type: "button", id: "tg-do-all", disabled: !n, onclick: () => triageComboPreview(s) }, icon("bolt"), n ? `Do all (${n})` : "Do all")));
+}
+function tgComboSteps(s) {
+  return [...(s._combo || new Map()).entries()].map(([kind, label]) => (TG_NEEDS_LABEL.has(kind) ? { kind, label: (label || "").trim() } : { kind }));
+}
+async function triageComboPreview(s) {
+  const t = S.tg;
+  const steps = tgComboSteps(s);
+  if (!steps.length) return;
+  const missing = steps.find((x) => TG_NEEDS_LABEL.has(x.kind) && !x.label);
+  if (missing) { const inp = $(`#tg-cl-${missing.kind}`); toast(missing.kind === "move" ? "Which folder?" : "Which label?"); if (inp) inp.focus(); return; }
+  if (steps.some((x) => x.kind === "move")) await loadFolders().catch(() => {});
+  const body = { sender: s.sender, actions: steps, include: tgInclude(s, steps.map((x) => x.kind)), scope: s._scope || "inbox" };
+  let p;
+  try { p = await api("triage/preview", body); } catch (e) { return toast(e.message); }
+  const danger = steps.some((x) => x.kind === "trash");
+  const left = Object.entries(p.left_alone || {}).filter(([, n]) => n).map(([why, n]) => `${fmtN(n)} ${why}`);
+  const u = p.unsubscribe;
+  t.pending = { s, key: "combo", combo: body, rerun: () => triageComboPreview(s) };
+  fill($("#tg-confirm"), h("div", { class: "tg-confirm tg-combo-confirm" + (danger ? " danger" : "") },
+    h("div", { class: "grow" }, h("b", {}, `${plural(p.steps.length, "step")} for ${s.name || s.sender}`),
+      h("ol", { class: "tg-steps" }, p.steps.map((st) => h("li", {}, icon(KIND_ICON[st.kind] || STEP_ICON[st.kind] || "spark"), h("b", {}, CMD_KIND[st.kind] || st.kind), st.label ? [{ move: " to ", label: " ", unlabel: " " }[st.kind] || " ", h("b", {}, st.label)] : "",
+        st.kind === "unsubscribe"
+          ? h("span", { class: "muted small" }, u ? (u.one_click ? " · in one click" : u.url || u.mailto ? " · their link opens for you (nothing is sent for you)" : "") : " · no unsubscribe link found")
+          : h("span", { class: "muted small" }, ` · ${plural(st.count, "email")}`)))),
+      left.length ? h("div", { class: "muted small" }, icon("shield"), " Left alone: " + left.join(", ")) : null,
+      (p.included || []).length ? h("div", { class: "muted small" }, icon("check"), " Including: " + p.included.join(", ")) : null),
+    h("span", { class: "spacer" }),
+    h("button", { class: "btn sm ghost", type: "button", onclick: triageCancel }, "Cancel", h("kbd", {}, "Esc")),
+    h("button", { class: "btn sm " + (danger ? "danger solid" : "primary"), type: "button", id: "tg-ok", onclick: triageConfirm }, "Do all", h("kbd", {}, "Enter"))));
+  $("#tg-ok").focus();
 }
 async function triageDecide(key) {
   const t = S.tg, s = t.queue[t.i];
@@ -2356,11 +2501,12 @@ function triageFolderForm(s, { title, value, go, hint, rule, onGo }) {
 function tgLeft(p) { return Object.entries(p.skipped || {}).filter(([, n]) => n).map(([why, n]) => `${fmtN(n)} ${why}`); }
 async function triagePreview(s, key, a, label) {
   const t = S.tg;
-  const body = { kind: a.kind || key, target: a.target ? planTarget(a.target) : { senders: [s.sender] }, label: key === "move" ? label : null, ...(a.source ? { source: a.source } : {}) };
+  const body = { kind: a.kind || key, target: a.target ? planTarget(a.target) : { senders: [s.sender] }, label: key === "move" ? label : null, ...(a.source ? { source: a.source } : {}),
+    include: tgInclude(s, [key]) };
   let p;
   try { p = await api("plan", body); } catch (e) { return toast(e.message); }
   const left = tgLeft(p);
-  t.pending = { p, s, key };
+  t.pending = { p, s, key, rerun: () => triagePreview(s, key, a, label) };
   const change = key === "move" ? h("button", { class: "linkish small", type: "button", id: "tg-change",
     onclick: () => triageFolderForm(s, { title: "Move to a folder", value: label, go: "Preview", onGo: (name) => triagePreview(s, key, a, name) }) }, "change folder") : null;
   fill($("#tg-confirm"), h("div", { class: "tg-confirm" + (body.kind === "trash" ? " danger" : "") },
@@ -2387,10 +2533,11 @@ async function triageNewFolder(s, opt) {
 async function triageNewPreview(s, name, rule) {
   const t = S.tg;
   let p;
-  try { p = await api("plan", { kind: "move", target: { senders: [s.sender] }, label: name }); } catch (e) { return toast(e.message); }
+  const include = tgInclude(s, ["new"]);
+  try { p = await api("plan", { kind: "move", target: { senders: [s.sender] }, label: name, include }); } catch (e) { return toast(e.message); }
   const exists = (S.folders || []).some((f) => f.name.toLowerCase() === name.toLowerCase());
   const left = tgLeft(p);
-  t.pending = { s, key: "new", newFolder: { name, rule } };
+  t.pending = { s, key: "new", newFolder: { name, rule, include }, rerun: () => triageNewPreview(s, name, rule) };
   fill($("#tg-confirm"), h("div", { class: "tg-confirm" },
     h("div", {}, h("b", {}, `${exists ? "Move" : "Create"} `), exists ? "" : [h("b", {}, name), " and move "], h("b", {}, plural(p.count, "email")), exists ? [" to ", h("b", {}, name)] : " there", "?",
       " ", h("button", { class: "linkish small", type: "button", onclick: () => triageFolderForm(s, { title: "New folder for " + (s.name || s.sender), value: name, go: "Preview", rule: true,
@@ -2409,10 +2556,23 @@ async function triageConfirm() {
   if (!pend || pend.form) return;
   S.tg.pending = null;
   if (pend.newFolder) {  // the server makes the folder, moves the mail and (optionally) adds the rule, then records the decision
-    const { name, rule } = pend.newFolder;
-    const job = runJob(api("triage/new_folder", { sender: pend.s.sender, name, rule }));
+    const { name, rule, include } = pend.newFolder;
+    const job = runJob(api("triage/new_folder", { sender: pend.s.sender, name, rule, include }));
     job.then((r) => { if (r) { toast(`Moved ${pend.s.name || pend.s.sender} to ${r.folder || name}`, r.action_id ? { label: "Undo", fn: () => undo(r.action_id) } : null); loadFolders().catch(() => {}); } });
     return triageNext(pend.s, "new", job);
+  }
+  if (pend.combo) {  // the server runs every step in order (and records the decision), as one job
+    const who = pend.s.name || pend.s.sender;
+    const job = runJob(api("triage/combo", pend.combo));
+    job.then((r) => {
+      if (!r) return;
+      const bad = (r.steps || []).filter((x) => !x.ok);
+      const u = r.unsubscribe || {};
+      if (u && !u.error && u.method !== "one-click" && (u.url || u.mailto)) toast(`${who}: finish unsubscribing on their side`, { label: "Open their page", fn: () => openSafe(u.url || u.mailto) });
+      else toast(bad.length ? `${who}: ${bad.map((x) => (CMD_KIND[x.kind] || x.kind) + " failed (" + (x.error || "?") + ")").join("; ")}`
+        : `${who}: ${plural((r.steps || []).length, "step")} done`, r.action_ids && r.action_ids.length ? { label: "Undo", fn: () => comboUndo(r, pend.s.sender) } : null);
+    });
+    return triageNext(pend.s, "combo", job);
   }
   const job = runJob(api("apply", { plan_id: pend.p.plan_id }));  // runs in the background; the next card shows at once
   job.then((r) => { if (r) toast(`${CMD_KIND[pend.p.kind] || pend.p.kind}: ${plural(r.changed, "email")} from ${pend.s.name || pend.s.sender}`, r.action_id ? { label: "Undo", fn: () => undo(r.action_id) } : null); });
@@ -2427,11 +2587,15 @@ function triageNext(s, key, job) {
   S.tg.i += 1;
   renderTriage();
 }
+async function comboUndo(r, sender) {
+  const u = await runJob(api("triage/combo_undo", { action_ids: r.action_ids, sender }));
+  if (u) toast(`Undone: ${plural((u.undone || []).length, "step")}` + ((r.unsubscribe && r.unsubscribe.method === "one-click") ? " (the unsubscribe can't be taken back)" : ""));
+}
 async function triageUndo() {
   const t = S.tg, last = t.hist.pop();
   if (!last) return;
   triageCancel();
-  if (last.job) { const r = await last.job; if (r && r.action_id) await undo(r.action_id); }
+  if (last.job) { const r = await last.job; if (r && r.action_ids) await comboUndo(r, last.s.sender); else if (r && r.action_id) await undo(r.action_id); }
   await api("triage/decide", { sender: last.s.sender, decision: "undo" }).catch(() => {});
   t.i = last.i;
   if (last.key === "unsubscribe") toast("Back to that sender (an unsubscribe can't be taken back)");
@@ -2450,6 +2614,12 @@ function triageKeys(e) {
     return;
   }
   if (e.key === "z" || e.key === "Backspace") { e.preventDefault(); return triageUndo(); }
+  if (e.shiftKey) {
+    const hit = TG_COMBO.find(([, , , k]) => k && k === e.key.toLowerCase());
+    const sc = S.tg.queue[S.tg.i];
+    if (hit && sc && (hit[0] !== "unsubscribe" || tgOptions(sc).some((o) => o.key === "unsubscribe"))) { e.preventDefault(); tgComboToggle(sc, hit[0]); }
+    return;
+  }
   const key = TG_KEYS[e.key.toLowerCase()];
   const s = S.tg.queue[S.tg.i];
   if (key && s && tgOptions(s).some((o) => o.key === key)) { e.preventDefault(); triageDecide(key); }
@@ -2712,6 +2882,7 @@ $("#bulk-clear").onclick = () => {
   renderBulk();
   if (S.tab === "senders") renderSenders(); else if (S.tab === "filter") renderFilter(); else if (S.tab === "largest") loadLargest();
 };
+$("#bulk-more").onclick = () => { const s = selection(); if (s.n) openTagMenu($("#bulk-more-wrap"), s.target, true); };
 $$("[data-bulk]").forEach((b) => b.onclick = () => {
   const s = selection();
   if (!s.n) return;
